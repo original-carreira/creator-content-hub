@@ -5,6 +5,8 @@ import com.creatorcontenthub.application.dto.IngestYoutubeRequest
 import com.creatorcontenthub.application.port.JobRepository
 import com.creatorcontenthub.application.usecase.CancelJobUseCase
 import com.creatorcontenthub.application.usecase.IngestYoutubeUseCase
+import com.creatorcontenthub.application.usecase.IngestLocalMediaUseCase
+import com.creatorcontenthub.infrastructure.adapter.LocalMediaInspectionUnavailableException
 import com.creatorcontenthub.application.usecase.ListJobsUseCase
 import com.creatorcontenthub.application.usecase.ResumeJobUseCase
 import com.creatorcontenthub.domain.exception.TooManyRequestsException
@@ -18,15 +20,44 @@ import io.ktor.server.application.*
 import io.ktor.server.request.*
 import io.ktor.server.response.respond
 import io.ktor.server.routing.*
+import io.ktor.http.content.*
 
 fun Route.ingestRoutes(
     useCase: IngestYoutubeUseCase,
     jobRepository: JobRepository,
     listJobsUseCase: ListJobsUseCase,
     cancelJobUseCase: CancelJobUseCase,
-    resumeJobUseCase: ResumeJobUseCase
+    resumeJobUseCase: ResumeJobUseCase,
+    localMediaUseCase: IngestLocalMediaUseCase
 ) {
     val logger = LoggerFactory.getLogger("IngestRoutes")
+    post("/ingest/local") {
+        try {
+            var response: com.creatorcontenthub.application.dto.IngestYoutubeResponse? = null
+            val multipart = call.receiveMultipart()
+            multipart.forEachPart { part ->
+                try {
+                    if (part is PartData.FileItem && response == null) {
+                        val name = part.originalFileName?.takeIf { it.isNotBlank() } ?: "upload.media"
+                        response = localMediaUseCase.execute(part.streamProvider(), name)
+                    }
+                } finally {
+                    part.dispose()
+                }
+            }
+            val result = response ?: run {
+                call.respondError(HttpStatusCode.BadRequest, "File is required")
+                return@post
+            }
+            call.respondSuccess(result)
+        } catch (ex: IllegalArgumentException) {
+            call.respondError(HttpStatusCode.BadRequest, ex.message ?: "Invalid file")
+        } catch (ex: LocalMediaInspectionUnavailableException) {
+            call.respondError(HttpStatusCode.InternalServerError, ex.message ?: "Media inspection is unavailable")
+        } catch (ex: Exception) {
+            call.respondError(HttpStatusCode.InternalServerError, "Failed to start local ingestion")
+        }
+    }
     post("/ingest/youtube") {
 
         val request = try {

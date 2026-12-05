@@ -121,18 +121,6 @@ function renderWorkspaceToolbar() {
                     Export DOCX
                 </button>
 
-                <button
-                    id="workspaceMediaButton"
-                    type="button"
-                    style="
-                        padding:10px 14px;
-                        border:none;
-                        border-radius:8px;
-                        cursor:pointer;
-                    "
-                >
-                    Media
-                </button>
             </div>
         </div>
     `;

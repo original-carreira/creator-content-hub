@@ -5,7 +5,11 @@ import com.creatorcontenthub.application.dto.ExportMaterializedSelectionRequest
 import com.creatorcontenthub.application.dto.JobResponse
 import com.creatorcontenthub.application.dto.TranscriptResponse
 import com.creatorcontenthub.application.dto.TranscriptSegmentResponse
-import com.creatorcontenthub.application.usecase.ExportAssetIsNotVideoException
+import com.creatorcontenthub.application.usecase.ExportAssetIsNotMediaException
+import com.creatorcontenthub.application.usecase.AudioClipExportProcessingException
+import com.creatorcontenthub.application.usecase.AudioClipOutsideSourceException
+import com.creatorcontenthub.infrastructure.adapter.BrowserPlaybackCompatibilityAdapter
+import com.creatorcontenthub.infrastructure.adapter.BrowserPlaybackPreparationException
 import com.creatorcontenthub.application.usecase.ExportJobNotFoundException
 import com.creatorcontenthub.application.usecase.ExportMaterializedSelectionUseCase
 import com.creatorcontenthub.application.usecase.ExportVideoAssetNotFoundException
@@ -16,6 +20,7 @@ import com.creatorcontenthub.application.usecase.VideoClipOutsideSourceException
 import com.creatorcontenthub.application.port.AssetRepository
 import com.creatorcontenthub.application.port.JobRepository
 import com.creatorcontenthub.domain.model.AssetType
+import com.creatorcontenthub.domain.model.JobSource
 import com.creatorcontenthub.infrastructure.files.FilenameSanitizer
 import com.creatorcontenthub.infrastructure.http.respondError
 import com.creatorcontenthub.infrastructure.http.respondSuccess
@@ -40,7 +45,8 @@ import org.slf4j.LoggerFactory
 fun Route.jobRoutes(
     repository: JobRepository,
     assetRepository: AssetRepository,
-    exportMaterializedSelectionUseCase: ExportMaterializedSelectionUseCase
+    exportMaterializedSelectionUseCase: ExportMaterializedSelectionUseCase,
+    browserPlaybackCompatibilityAdapter: BrowserPlaybackCompatibilityAdapter
 ) {
 
     val logger = LoggerFactory.getLogger("JobRoutes")
@@ -61,6 +67,8 @@ fun Route.jobRoutes(
             return@get
         }
 
+        val jobAssets = assetRepository.findByJobId(jobId)
+
         val response = JobResponse(
             status = job.status.name,
             createdAt = job.createdAt,
@@ -73,10 +81,36 @@ fun Route.jobRoutes(
             audioAvailable =
                 !job.audioPath.isNullOrBlank(),
             videoAvailable =
-                !job.videoPath.isNullOrBlank()
+                if (job.source == JobSource.LOCAL) {
+                    jobAssets.any { it.assetType == AssetType.VIDEO }
+                } else {
+                    !job.videoPath.isNullOrBlank()
+                }
         )
 
         call.respondSuccess(response)
+    }
+
+    get("/jobs/{jobId}/thumbnail") {
+        val jobId = call.parameters["jobId"]
+        if (jobId.isNullOrBlank()) {
+            call.respondError(HttpStatusCode.BadRequest, "jobId is required")
+            return@get
+        }
+
+        val job = repository.findById(jobId)
+        if (job == null || job.source != JobSource.LOCAL || job.videoPath.isNullOrBlank()) {
+            call.respondError(HttpStatusCode.NotFound, "Thumbnail not available")
+            return@get
+        }
+
+        val thumbnail = File(job.videoPath).parentFile?.resolve("thumbnail.jpg")
+        if (thumbnail == null || !thumbnail.isFile || thumbnail.length() == 0L) {
+            call.respondError(HttpStatusCode.NotFound, "Thumbnail not available")
+            return@get
+        }
+
+        call.respondFile(thumbnail)
     }
 
     get("/jobs/{jobId}/assets") {
@@ -372,7 +406,7 @@ fun Route.jobRoutes(
             return@post
         }
 
-        val outputFile = try {
+        val exportedSelection = try {
             exportMaterializedSelectionUseCase.execute(
                 jobId = jobId,
                 assetId = assetId,
@@ -385,8 +419,8 @@ fun Route.jobRoutes(
         } catch (_: ExportVideoAssetNotFoundException) {
             call.respondError(HttpStatusCode.NotFound, "Video asset not found")
             return@post
-        } catch (_: ExportAssetIsNotVideoException) {
-            call.respondError(HttpStatusCode.BadRequest, "Asset is not a VIDEO")
+        } catch (_: ExportAssetIsNotMediaException) {
+            call.respondError(HttpStatusCode.BadRequest, "Asset is not audio or video media")
             return@post
         } catch (_: ExportVideoSourceUnavailableException) {
             call.respondError(HttpStatusCode.NotFound, "Video source is unavailable")
@@ -397,8 +431,21 @@ fun Route.jobRoutes(
         } catch (_: VideoClipOutsideSourceException) {
             call.respondError(HttpStatusCode.BadRequest, "Selection is outside video duration")
             return@post
+        } catch (_: AudioClipOutsideSourceException) {
+            call.respondError(HttpStatusCode.BadRequest, "Selection is outside audio duration")
+            return@post
         } catch (exception: kotlinx.coroutines.CancellationException) {
             throw exception
+        } catch (exception: AudioClipExportProcessingException) {
+            logger.error(
+                "event=audio_clip_export_failed jobId={} assetId={} selectionId={} message={}",
+                jobId,
+                assetId,
+                request.selectionId,
+                exception.message
+            )
+            call.respondError(HttpStatusCode.InternalServerError, "Could not export the selected audio interval")
+            return@post
         } catch (exception: VideoClipExportProcessingException) {
             logger.error(
                 "event=video_clip_export_failed jobId={} assetId={} selectionId={} message={}",
@@ -414,27 +461,39 @@ fun Route.jobRoutes(
             return@post
         }
 
+        val extension = if (exportedSelection.assetType == AssetType.AUDIO) "mp3" else "mp4"
         val filename = buildSelectionExportFilename(
             jobId = jobId,
             selectionId = request.selectionId,
             startTime = request.startTime,
-            endTime = request.endTime
+            endTime = request.endTime,
+            extension = extension
         )
 
         try {
             call.respond(
-                TemporaryMp4Content(
-                    file = outputFile,
-                    filename = filename
+                TemporarySelectionContent(
+                    file = exportedSelection.file,
+                    filename = filename,
+                    contentType = if (exportedSelection.assetType == AssetType.AUDIO) {
+                        ContentType.parse("audio/mpeg")
+                    } else {
+                        ContentType.parse("video/mp4")
+                    }
                 )
             )
         } catch (exception: Throwable) {
-            outputFile.delete()
+            exportedSelection.file.delete()
             throw exception
         }
 
         logger.info(
-            "event=video_clip_export_response_started jobId={} assetId={} selectionId={} start={} end={}",
+            "event={} jobId={} assetId={} selectionId={} start={} end={}",
+            if (exportedSelection.assetType == AssetType.AUDIO) {
+                "audio_clip_export_response_started"
+            } else {
+                "video_clip_export_response_started"
+            },
             jobId,
             assetId,
             request.selectionId,
@@ -488,10 +547,10 @@ fun Route.jobRoutes(
             return@get
         }
 
-        if (asset.assetType != AssetType.VIDEO) {
+        if (asset.assetType != AssetType.VIDEO && asset.assetType != AssetType.AUDIO) {
             call.respondError(
                 HttpStatusCode.BadRequest,
-                "Asset is not a VIDEO"
+                "Asset is not audio or video media"
             )
             return@get
         }
@@ -509,14 +568,38 @@ fun Route.jobRoutes(
             return@get
         }
 
-        call.respondFile(
+        val playbackFile = if (
+            asset.assetType == AssetType.VIDEO &&
+            repository.findById(jobId)?.source == JobSource.LOCAL
+        ) {
+            try {
+                browserPlaybackCompatibilityAdapter.resolvePlaybackFile(file, assetId)
+            } catch (exception: kotlinx.coroutines.CancellationException) {
+                throw exception
+            } catch (exception: BrowserPlaybackPreparationException) {
+                logger.error(
+                    "event=browser_playback_variant_failed jobId={} assetId={} message={}",
+                    jobId,
+                    assetId,
+                    exception.message
+                )
+                call.respondError(
+                    HttpStatusCode.InternalServerError,
+                    "Could not prepare this media for browser playback"
+                )
+                return@get
+            }
+        } else {
             file
-        )
+        }
+
+        call.respondFile(playbackFile)
 
         logger.info(
-            "event=video_stream_requested jobId={} assetId={}",
+            "event=media_stream_requested jobId={} assetId={} assetType={}",
             jobId,
-            assetId
+            assetId,
+            asset.assetType
         )
     }
 
@@ -572,7 +655,8 @@ private fun buildSelectionExportFilename(
     jobId: String,
     selectionId: String,
     startTime: Double,
-    endTime: Double
+    endTime: Double,
+    extension: String = "mp4"
 ): String {
 
     fun formatTime(value: Double): String =
@@ -587,18 +671,16 @@ private fun buildSelectionExportFilename(
     val exportName =
         "Selecao_${selectionId}_${formatTime(startTime)}_a_${formatTime(endTime)}"
 
-    return "${FilenameSanitizer.sanitizeFilename(exportName, jobId)}.mp4"
+    return "${FilenameSanitizer.sanitizeFilename(exportName, jobId)}.$extension"
 }
 
-private class TemporaryMp4Content(
+private class TemporarySelectionContent(
     private val file: File,
-    private val filename: String
+    private val filename: String,
+    override val contentType: ContentType
 ) : OutgoingContent.WriteChannelContent() {
 
     private val size = file.length()
-
-    override val contentType =
-        ContentType.parse("video/mp4")
 
     override val contentLength = size
 

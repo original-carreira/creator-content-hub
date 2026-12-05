@@ -1,0 +1,149 @@
+package com.creatorcontenthub.infrastructure.adapter
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeUnit
+
+data class LocalMediaInspection(
+    val container: String,
+    val containerDescription: String,
+    val containerBrands: List<String>,
+    val videoCodecs: List<String>,
+    val audioCodecs: List<String>,
+    val audioDecodeSamplePassed: Boolean,
+    val hasVisualVideo: Boolean
+)
+
+class LocalMediaInspectionUnavailableException(message: String, cause: Throwable) : RuntimeException(message, cause)
+
+class FFprobeLocalMediaInspector {
+
+    fun inspect(file: File): LocalMediaInspection {
+        require(file.isFile && file.length() > 0L) {
+            "O arquivo de mídia está ausente ou vazio."
+        }
+
+        val probeOutput = runCommand(
+            command = listOf(
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=format_name,format_long_name:format_tags=major_brand,compatible_brands",
+                "-show_entries", "stream=codec_type,codec_name,codec_long_name,codec_tag_string:stream_disposition=attached_pic",
+                "-of", "json", file.absolutePath
+            ),
+            timeoutSeconds = 20,
+            failureMessage = "Não foi possível identificar o formato da mídia com FFprobe."
+        )
+
+        val root = try {
+            Json.parseToJsonElement(probeOutput).jsonObject
+        } catch (_: Exception) {
+            throw IllegalArgumentException("O conteúdo do arquivo não pôde ser identificado como mídia válida.")
+        }
+        val format = root["format"]?.jsonObject
+            ?: throw IllegalArgumentException("O container do arquivo não pôde ser identificado.")
+        val container = format["format_name"]?.jsonPrimitive?.content
+            ?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("O container do arquivo não pôde ser identificado.")
+        val description = format["format_long_name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val tags = format["tags"]?.jsonObject
+        val brands = listOf("major_brand", "compatible_brands")
+            .mapNotNull { key -> tags?.get(key)?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } }
+        val streams = root["streams"]?.jsonArray.orEmpty()
+        val audio = streams.filter { it.jsonObject["codec_type"]?.jsonPrimitive?.content == "audio" }
+        val video = streams.filter { stream ->
+            val json = stream.jsonObject
+            val isVideo = json["codec_type"]?.jsonPrimitive?.content == "video"
+            val isEmbeddedCover =
+                json["disposition"]?.jsonObject
+                    ?.get("attached_pic")?.jsonPrimitive?.contentOrNull == "1"
+            isVideo && !isEmbeddedCover
+        }
+
+        require(audio.isNotEmpty()) {
+            "Formato identificado ($container), mas o arquivo não contém faixa de áudio para transcrição."
+        }
+
+        val audioCodecs = audio.mapNotNull { stream ->
+            val codec = stream.jsonObject["codec_name"]?.jsonPrimitive?.contentOrNull
+            val tag = stream.jsonObject["codec_tag_string"]?.jsonPrimitive?.contentOrNull
+            when {
+                !codec.isNullOrBlank() && !tag.isNullOrBlank() -> "$codec ($tag)"
+                !codec.isNullOrBlank() -> codec
+                else -> null
+            }
+        }
+        require(audioCodecs.isNotEmpty()) {
+            "Container identificado ($container), mas o codec de áudio não pôde ser identificado."
+        }
+
+        val decodeOutput = runCommand(
+            command = listOf(
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-i", file.absolutePath,
+                "-map", "0:a:0", "-t", "1", "-f", "null", "-"
+            ),
+            timeoutSeconds = 20,
+            failureMessage = "O FFmpeg não conseguiu verificar a faixa de áudio."
+        )
+        require(decodeOutput.isBlank()) {
+            "Formato identificado ($container), mas o FFmpeg não conseguiu decodificar uma amostra de áudio: ${decodeOutput.take(500)}"
+        }
+
+        return LocalMediaInspection(
+            container = container,
+            containerDescription = description,
+            containerBrands = brands,
+            videoCodecs = video.mapNotNull { stream ->
+                val json = stream.jsonObject
+                val codec = json["codec_name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val tag = json["codec_tag_string"]?.jsonPrimitive?.contentOrNull
+                if (tag.isNullOrBlank()) codec else "$codec ($tag)"
+            },
+            audioCodecs = audioCodecs,
+            audioDecodeSamplePassed = true,
+            hasVisualVideo = video.isNotEmpty()
+        )
+    }
+
+    private fun runCommand(
+        command: List<String>,
+        timeoutSeconds: Long,
+        failureMessage: String
+    ): String {
+        val process = try {
+            ProcessBuilder(command).redirectErrorStream(true).start()
+        } catch (ex: Exception) {
+            throw LocalMediaInspectionUnavailableException(
+                "FFmpeg/FFprobe não está disponível para identificar e verificar a mídia.",
+                ex
+            )
+        }
+
+        val output = ByteArrayOutputStream()
+        val reader = Thread {
+            process.inputStream.use { it.copyTo(output) }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            reader.join(1_000)
+            throw IllegalArgumentException("$failureMessage A verificação excedeu ${timeoutSeconds}s.")
+        }
+        reader.join(1_000)
+
+        val text = output.toString(StandardCharsets.UTF_8)
+        require(process.exitValue() == 0) {
+            "$failureMessage ${text.take(500)}".trim()
+        }
+        return text
+    }
+}

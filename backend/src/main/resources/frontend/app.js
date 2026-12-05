@@ -1051,6 +1051,12 @@ function clearUrlInput() {
     }
 }
 
+function showSelectedMediaFile(input) {
+    const name = input.files?.[0]?.name || "Nenhum arquivo selecionado";
+    const nameEl = document.getElementById("selectedMediaFileName");
+    if (nameEl) nameEl.textContent = name;
+}
+
 function getStatusLabel(status) {
     if (!status) return "—";
 
@@ -1288,18 +1294,24 @@ async function deleteSelected() {
     }
 
     if (!confirm("Tem certeza que deseja deletar os itens selecionados?")) return;
-
-    await deleteJobs(ids);
-
-    loadJobs();
+    const deleteFiles = confirm("Remover também os arquivos locais dentro das pastas dos Jobs? Esta ação não pode ser desfeita. Cancelar mantém os arquivos.");
+    try {
+        await deleteJobs(ids, deleteFiles);
+        loadJobs();
+    } catch (error) {
+        alert(`Falha na exclusão. ${error.message}`);
+    }
 }
 
 async function deleteAll() {
     if (!confirm("Tem certeza que deseja deletar TODOS os jobs?")) return;
-
-    await deleteJobs([]);
-
-    loadJobs();
+    const deleteFiles = confirm("Remover também os arquivos locais dentro das pastas dos Jobs? Esta ação não pode ser desfeita. Cancelar mantém os arquivos.");
+    try {
+        await deleteJobs([], deleteFiles);
+        loadJobs();
+    } catch (error) {
+        alert(`Falha na exclusão. ${error.message}`);
+    }
 }
 
 async function loadDetails(jobId) {
@@ -1538,13 +1550,23 @@ function renderLegacyDetailsShellBridge(job) {
 
 async function ingest() {
     const urlInput = document.getElementById("urlInput");
+    const fileInput = document.getElementById("mediaFileInput");
     const statusEl = document.getElementById("ingestStatus");
-    const button = document.getElementById("ingestBtn");
 
     const url = urlInput.value.trim();
+    const file = fileInput?.files?.[0];
+    const button = document.getElementById(file ? "localIngestBtn" : "ingestBtn");
 
-    if (!url) {
-        statusEl.innerText = "Informe uma URL válida";
+    if (!url && !file) {
+        statusEl.innerText = "Informe uma URL ou selecione um arquivo";
+        return;
+    }
+    if (url && file) {
+        statusEl.innerText = "Use a URL ou o arquivo, não ambos";
+        return;
+    }
+    if (file && file.size === 0) {
+        statusEl.innerText = "O arquivo selecionado está vazio";
         return;
     }
 
@@ -1556,7 +1578,7 @@ async function ingest() {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 8000);
 
-        const data = await ingestYoutube(url);
+        const data = file ? await jobsApi.ingestLocalMedia(file) : await jobsApi.ingestYoutube(url);
 
         clearTimeout(timeout);
 
@@ -1577,6 +1599,10 @@ async function ingest() {
 
         statusEl.innerText = `Job criado: ${jobId}`;
         urlInput.value = "";
+        if (fileInput) {
+            fileInput.value = "";
+            showSelectedMediaFile(fileInput);
+        }
 
         // ========================================
         // START REALTIME SSE

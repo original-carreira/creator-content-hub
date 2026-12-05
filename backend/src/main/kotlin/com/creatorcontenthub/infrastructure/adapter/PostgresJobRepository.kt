@@ -5,6 +5,7 @@ import com.creatorcontenthub.domain.model.ErrorType
 import com.creatorcontenthub.domain.model.JobStage
 import com.creatorcontenthub.domain.model.JobState
 import com.creatorcontenthub.domain.model.JobStatus
+import com.creatorcontenthub.domain.model.JobSource
 import com.creatorcontenthub.domain.model.Transcript
 import org.slf4j.LoggerFactory
 import java.sql.Types
@@ -42,6 +43,7 @@ class PostgresJobRepository(
                 started_at,
                 finished_at,
                 video_id,
+                source,
                 title,
                 transcription,
                 transcript_json,
@@ -56,7 +58,7 @@ class PostgresJobRepository(
                 error_type,
                 error_message
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """.trimIndent()
 
         dataSource.connection.use { conn ->
@@ -69,24 +71,25 @@ class PostgresJobRepository(
 
                 stmt.setLongOrNull(6, job.finishedAt)
                 stmt.setString(7, job.videoId)
-                stmt.setString(8, job.title)
+                stmt.setString(8, job.source.name)
+                stmt.setString(9, job.title)
 
-                stmt.setString(9, job.transcription)
-                stmt.setString(10, transcriptJson)
+                stmt.setString(10, job.transcription)
+                stmt.setString(11, transcriptJson)
 
-                stmt.setLongOrNull(11, job.transcriptionCompletedAt)
-                stmt.setString(12, job.summary)
-                stmt.setLongOrNull(13, job.summaryCompletedAt)
+                stmt.setLongOrNull(12, job.transcriptionCompletedAt)
+                stmt.setString(13, job.summary)
+                stmt.setLongOrNull(14, job.summaryCompletedAt)
 
-                stmt.setString(14, job.transcriptionPath)
-                stmt.setString(15, job.summaryPath)
-                stmt.setString(16, job.audioPath)
+                stmt.setString(15, job.transcriptionPath)
+                stmt.setString(16, job.summaryPath)
+                stmt.setString(17, job.audioPath)
 
-                stmt.setString(17, job.videoPath)
-                stmt.setString(18, job.thumbnailUrl)
+                stmt.setString(18, job.videoPath)
+                stmt.setString(19, job.thumbnailUrl)
 
-                stmt.setString(19, job.errorType?.name)
-                stmt.setString(20, job.errorMessage)
+                stmt.setString(20, job.errorType?.name)
+                stmt.setString(21, job.errorMessage)
 
                 stmt.executeUpdate()
             }
@@ -111,6 +114,7 @@ class PostgresJobRepository(
                 status = ?,
                 stage = ?,
                 video_id = ?,
+                source = ?,
                 finished_at = ?,
                 transcription = ?,
                 transcript_json = ?,
@@ -133,24 +137,25 @@ class PostgresJobRepository(
                 stmt.setString(1, job.status.name)
                 stmt.setString(2, job.stage.name)
                 stmt.setString(3, job.videoId)
-                stmt.setLongOrNull(4, job.finishedAt)
-                stmt.setString(5, job.transcription)
-                stmt.setString(6, transcriptJson)
-                stmt.setLongOrNull(7, job.transcriptionCompletedAt)
-                stmt.setString(8, job.summary)
-                stmt.setLongOrNull(9, job.summaryCompletedAt)
-                stmt.setString(10, job.errorType?.name)
-                stmt.setString(11, job.errorMessage)
-                stmt.setString(12, job.title)
+                stmt.setString(4, job.source.name)
+                stmt.setLongOrNull(5, job.finishedAt)
+                stmt.setString(6, job.transcription)
+                stmt.setString(7, transcriptJson)
+                stmt.setLongOrNull(8, job.transcriptionCompletedAt)
+                stmt.setString(9, job.summary)
+                stmt.setLongOrNull(10, job.summaryCompletedAt)
+                stmt.setString(11, job.errorType?.name)
+                stmt.setString(12, job.errorMessage)
+                stmt.setString(13, job.title)
 
-                stmt.setString(13, job.thumbnailUrl)
+                stmt.setString(14, job.thumbnailUrl)
 
-                stmt.setString(14, job.transcriptionPath)
-                stmt.setString(15, job.summaryPath)
-                stmt.setString(16, job.audioPath)
-                stmt.setString(17, job.videoPath)
+                stmt.setString(15, job.transcriptionPath)
+                stmt.setString(16, job.summaryPath)
+                stmt.setString(17, job.audioPath)
+                stmt.setString(18, job.videoPath)
 
-                stmt.setString(18, jobId)
+                stmt.setString(19, jobId)
 
                 stmt.executeUpdate()
             }
@@ -158,12 +163,24 @@ class PostgresJobRepository(
     }
 
     override fun delete(jobId: String) {
-        val sql = "DELETE FROM jobs WHERE job_id = ?"
-
         dataSource.connection.use { conn ->
-            conn.prepareStatement(sql).use { stmt ->
-                stmt.setString(1, jobId)
-                stmt.executeUpdate()
+            val previousAutoCommit = conn.autoCommit
+            conn.autoCommit = false
+            try {
+                conn.prepareStatement("DELETE FROM assets WHERE job_id = ?").use { stmt ->
+                    stmt.setString(1, jobId)
+                    stmt.executeUpdate()
+                }
+                conn.prepareStatement("DELETE FROM jobs WHERE job_id = ?").use { stmt ->
+                    stmt.setString(1, jobId)
+                    stmt.executeUpdate()
+                }
+                conn.commit()
+            } catch (exception: Exception) {
+                conn.rollback()
+                throw exception
+            } finally {
+                conn.autoCommit = previousAutoCommit
             }
         }
     }
@@ -250,6 +267,7 @@ class PostgresJobRepository(
                         createdAt = createdAt,
                         startedAt = startedAt,
                         videoId = rs.getString("video_id"),
+                        source = runCatching { JobSource.valueOf(rs.getString("source")) }.getOrDefault(JobSource.YOUTUBE),
                         finishedAt = safeFinishedAt,
                         transcription = safeTranscription,
                         transcript = transcript,
@@ -422,6 +440,7 @@ class PostgresJobRepository(
                         createdAt = createdAt,
                         startedAt = startedAt,
                         videoId = rs.getString("video_id"),
+                        source = runCatching { JobSource.valueOf(rs.getString("source")) }.getOrDefault(JobSource.YOUTUBE),
                         finishedAt = safeFinishedAt,
                         transcription = safeTranscription,
                         transcript = transcript,
@@ -448,7 +467,7 @@ class PostgresJobRepository(
                error_type, error_message,
                transcription, transcript_json, transcription_completed_at,
                summary, summary_completed_at,
-               video_id, title,
+               video_id, source, title,
                transcription_path, summary_path, audio_path,
                video_path,
                thumbnail_url
@@ -535,6 +554,7 @@ class PostgresJobRepository(
                         createdAt = createdAt,
                         startedAt = startedAt,
                         videoId = rs.getString("video_id"),
+                        source = runCatching { JobSource.valueOf(rs.getString("source")) }.getOrDefault(JobSource.YOUTUBE),
                         finishedAt = safeFinishedAt,
                         transcription = safeTranscription,
                         transcript = transcript,

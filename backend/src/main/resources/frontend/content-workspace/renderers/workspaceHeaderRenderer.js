@@ -1,49 +1,29 @@
 function renderJobHeader(job) {
+    const jobId =
+        window.ContentWorkspaceState
+            .workspaceState
+            .activeWorkspaceJobId;
 
     return `
-        <div
-            style="
-                display:flex;
-                gap:20px;
-                align-items:flex-start;
-                margin-bottom:15px;
-            "
-        >
-
-            <!-- THUMBNAIL -->
-            <div>
-                <img
-                    src="${job.thumbnailUrl || ''}"
-                    alt="thumb"
-                    style="
-                        width:240px;
-                        height:135px;
-                        object-fit:cover;
-                        border-radius:8px;
-                        background:#eee;
-                    "
-                    onerror="this.style.display='none'"
-                />
-            </div>
-
-            <!-- INFO -->
-            <div>
-
-                <div class="detail-block">
-                    <strong>Status:</strong> ${job.status}
+        <div class="workspace-job-header">
+            <img
+                class="workspace-job-thumbnail"
+                src="${job.thumbnailUrl || ''}"
+                alt=""
+                onerror="this.style.display='none'"
+            />
+            <div class="workspace-job-details">
+                <p class="workspace-eyebrow">Workspace do Job</p>
+                <h2 class="workspace-job-title">${job.title || "(sem título)"}</h2>
+                <div class="workspace-job-meta">
+                    <span class="workspace-job-status">Status: ${job.status || "Indisponível"}</span>
+                    <span class="workspace-job-id">ID: ${jobId || "Indisponível"}</span>
                 </div>
-
-                <div class="detail-block">
-                    <strong>Título:</strong>
-                    ${job.title || "(sem título)"}
-                </div>
-
             </div>
         </div>
     `;
 }
 
 window.WorkspaceHeaderRenderer = {
-
     renderJobHeader
 };

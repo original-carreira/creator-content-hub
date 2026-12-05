@@ -23,7 +23,7 @@ function renderVideoWorkspace(
                     margin-bottom:10px;
                 "
             >
-                <strong>Video Workspace</strong>
+                <strong>Player de vídeo</strong>
 
                 <span
                     style="
@@ -31,9 +31,11 @@ function renderVideoWorkspace(
                         color:#666;
                     "
                 >
-                    Primary Asset
+                    Vídeo vinculado ao Job
                 </span>
             </div>
+
+            <div id="mediaPlaybackStatus" role="status" aria-live="polite" style="min-height:1.4em;font-size:13px;color:#aaa">Preparando reprodução…</div>
 
             <div
                 style="
@@ -84,7 +86,7 @@ function renderVideoWorkspace(
                         margin-bottom:8px;
                     "
                 >
-                    Video Metadata
+                        Informações da mídia
                 </div>
 
                 <div

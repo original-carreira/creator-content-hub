@@ -2,7 +2,7 @@ function createSelectionCollectionController(
     options = {}
 ) {
 
-    const onChange =
+    let onChange =
         options?.onChange ?? null;
 
     /*
@@ -145,6 +145,10 @@ function createSelectionCollectionController(
 
     function getSelections() {
         return selections;
+    }
+
+    function setOnChange(callback) {
+        onChange = typeof callback === "function" ? callback : null;
     }
 
     function getSelection(
@@ -368,6 +372,8 @@ function createSelectionCollectionController(
         removeAllSelections,
 
         getSelections,
+
+        setOnChange,
 
         getSelection,
 

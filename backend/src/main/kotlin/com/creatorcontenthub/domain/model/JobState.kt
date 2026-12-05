@@ -8,6 +8,7 @@ data class JobState(
     val createdAt: Long,
     val startedAt: Long,
     val videoId: String? = null,
+    val source: JobSource = JobSource.YOUTUBE,
     val finishedAt: Long? = null,
 
     val errorType: ErrorType? = null,

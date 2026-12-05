@@ -29,6 +29,7 @@ import com.creatorcontenthub.application.usecase.ExportMaterializedSelectionUseC
 import com.creatorcontenthub.application.usecase.GetMediaNavigationContextByAssetUseCase
 import com.creatorcontenthub.application.usecase.GetMediaNavigationContextUseCase
 import com.creatorcontenthub.application.usecase.IngestYoutubeUseCase
+import com.creatorcontenthub.application.usecase.IngestLocalMediaUseCase
 import com.creatorcontenthub.application.usecase.ListJobsUseCase
 import com.creatorcontenthub.application.usecase.ResumeJobUseCase
 import com.creatorcontenthub.application.usecase.SearchJobsUseCase
@@ -44,6 +45,10 @@ import com.creatorcontenthub.controller.jobRoutes
 import com.creatorcontenthub.controller.mediaNavigationRoutes
 import com.creatorcontenthub.controller.searchRoutes
 import com.creatorcontenthub.infrastructure.adapter.FFmpegAudioGenerationAdapter
+import com.creatorcontenthub.infrastructure.adapter.FFmpegAudioClipExportAdapter
+import com.creatorcontenthub.infrastructure.adapter.BrowserPlaybackCompatibilityAdapter
+import com.creatorcontenthub.infrastructure.adapter.FFmpegThumbnailGenerator
+import com.creatorcontenthub.infrastructure.adapter.FFprobeLocalMediaInspector
 import com.creatorcontenthub.infrastructure.adapter.FFmpegVideoClipExportAdapter
 import com.creatorcontenthub.infrastructure.adapter.YtDlpVideoIngestionAdapter
 import com.creatorcontenthub.infrastructure.adapter.WhisperTranscriptionAdapter
@@ -67,6 +72,7 @@ import com.creatorcontenthub.infrastructure.metrics.JvmMetricsConfig
 import com.creatorcontenthub.infrastructure.metrics.PrometheusRegistry
 import com.creatorcontenthub.infrastructure.metrics.SearchMetrics
 import com.creatorcontenthub.infrastructure.storage.FileStorageService
+import com.creatorcontenthub.infrastructure.storage.StoragePaths
 import com.creatorcontenthub.infrastructure.adapter.PostgresJobQueueRepository
 import com.creatorcontenthub.infrastructure.adapter.PostgresMediaNavigationContextRepository
 import com.creatorcontenthub.infrastructure.runtime.RuntimeEventBus
@@ -242,16 +248,17 @@ fun Application.module() {
         .propertyOrNull("ytDlp.path")
         ?.getString()
 
-    val outputDir = System.getenv("OUTPUT_DIR")
-        ?: environment.config.propertyOrNull("app.outputDir")?.getString()
-        ?: "C:\\creator-content-hub-data"
+    val storagePaths = StoragePaths.configured(
+        System.getenv("OUTPUT_DIR"),
+        environment.config.propertyOrNull("app.outputDir")?.getString()
+    )
+    val outputDir = storagePaths.root.absolutePath
 
-    File(outputDir).mkdirs()
-    File("$outputDir/audio").mkdirs()
-    File("$outputDir/transcription").mkdirs()
-    File("$outputDir/temp").mkdirs()
+    listOf(storagePaths.root, storagePaths.jobs, storagePaths.audio, storagePaths.transcription,
+        storagePaths.temp, storagePaths.video).forEach { it.mkdirs() }
 
-    val fileStorageService = FileStorageService("$outputDir/jobs")
+    val fileStorageService = FileStorageService(storagePaths.jobs.absolutePath)
+    val thumbnailGenerator = FFmpegThumbnailGenerator(fileStorageService)
 
     val runtimeEventBus = RuntimeEventBus()
 
@@ -265,19 +272,31 @@ fun Application.module() {
     )
 
     val audioGenerationAdapter = FFmpegAudioGenerationAdapter(
-        fileStorageService = fileStorageService
+        fileStorageService = fileStorageService,
+        tempDirectory = storagePaths.temp
     )
 
     val videoClipExportAdapter =
         FFmpegVideoClipExportAdapter(
-            tempDirectory = File(outputDir, "temp")
+            tempDirectory = storagePaths.temp
+        )
+
+    val audioClipExportAdapter =
+        FFmpegAudioClipExportAdapter(
+            tempDirectory = storagePaths.temp
+        )
+
+    val browserPlaybackCompatibilityAdapter =
+        BrowserPlaybackCompatibilityAdapter(
+            tempDirectory = storagePaths.temp
         )
 
     val exportMaterializedSelectionUseCase =
         ExportMaterializedSelectionUseCase(
             jobRepository = jobRepository,
             assetRepository = assetRepository,
-            videoClipExportPort = videoClipExportAdapter
+            videoClipExportPort = videoClipExportAdapter,
+            audioClipExportPort = audioClipExportAdapter
         )
 
     val cleanupService = FileCleanupService(outputDir)
@@ -290,7 +309,8 @@ fun Application.module() {
     val transcriptionAdapter = WhisperTranscriptionAdapter(
         configuredPath = whisperPath,
         timeoutMinutes = 10,
-        jobRepository = jobRepository
+        jobRepository = jobRepository,
+        transcriptionRoot = storagePaths.transcription
     )
     val summarizationAdapter = FallbackSummarizationAdapter()
 
@@ -390,6 +410,15 @@ fun Application.module() {
         existingJobResolver,
         jobQueueRepository
     )
+    val ingestLocalMediaUseCase = IngestLocalMediaUseCase(
+        jobs = jobRepository,
+        queue = jobQueueRepository,
+        storage = fileStorageService,
+        assets = assetRegistrationService,
+        assetRepository = assetRepository,
+        thumbnailGenerator = thumbnailGenerator,
+        mediaInspector = FFprobeLocalMediaInspector()
+    )
 
     val cancelJobUseCase = CancelJobUseCase(jobRepository)
 
@@ -406,8 +435,8 @@ fun Application.module() {
         applicationScope.cancel()
     }
 
-    val deleteJobUseCase = DeleteJobUseCase(jobRepository)
-    val deleteJobsUseCase = DeleteJobsUseCase(jobRepository)
+    val deleteJobUseCase = DeleteJobUseCase(jobRepository, fileStorageService, assetRepository)
+    val deleteJobsUseCase = DeleteJobsUseCase(jobRepository, fileStorageService, assetRepository)
 
     // =============================
     // ROUTING
@@ -417,6 +446,7 @@ fun Application.module() {
         processTextUseCase,
         exportTextUseCase,
         ingestYoutubeUseCase,
+        ingestLocalMediaUseCase,
         jobRepository,
         assetRepository,
         ingestionMetrics,
@@ -433,7 +463,8 @@ fun Application.module() {
         getMediaNavigationContextByAssetUseCase,
         createMediaNavigationContextUseCase,
         updateMediaNavigationContextUseCase,
-        exportMaterializedSelectionUseCase
+        exportMaterializedSelectionUseCase,
+        browserPlaybackCompatibilityAdapter
     )
 }
 
@@ -489,6 +520,7 @@ fun Application.configureRouting(
     processTextUseCase: ProcessTextUseCase,
     exportTextUseCase: ExportTextUseCase,
     ingestYoutubeUseCase: IngestYoutubeUseCase,
+    ingestLocalMediaUseCase: IngestLocalMediaUseCase,
     jobRepository: JobRepository,
     assetRepository: AssetRepository,
     ingestionMetrics: IngestionMetrics,
@@ -505,7 +537,8 @@ fun Application.configureRouting(
     getMediaNavigationContextByAssetUseCase: GetMediaNavigationContextByAssetUseCase,
     createMediaNavigationContextUseCase: CreateMediaNavigationContextUseCase,
     updateMediaNavigationContextUseCase: UpdateMediaNavigationContextUseCase,
-    exportMaterializedSelectionUseCase: ExportMaterializedSelectionUseCase
+    exportMaterializedSelectionUseCase: ExportMaterializedSelectionUseCase,
+    browserPlaybackCompatibilityAdapter: BrowserPlaybackCompatibilityAdapter
 
 ) {
     routing {
@@ -518,7 +551,9 @@ fun Application.configureRouting(
             repository = jobRepository,
             assetRepository = assetRepository,
             exportMaterializedSelectionUseCase =
-                exportMaterializedSelectionUseCase
+                exportMaterializedSelectionUseCase,
+            browserPlaybackCompatibilityAdapter =
+                browserPlaybackCompatibilityAdapter
         )
         mediaNavigationRoutes(
             getMediaNavigationContextUseCase,
@@ -534,7 +569,8 @@ fun Application.configureRouting(
             jobRepository,
             listJobsUseCase,
             cancelJobUseCase,
-            resumeJobUseCase
+            resumeJobUseCase,
+            ingestLocalMediaUseCase
 
         )
 

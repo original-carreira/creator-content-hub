@@ -7,9 +7,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
 import java.io.File
+import java.io.IOException
 
 class FFmpegAudioGenerationAdapter(
     private val fileStorageService: FileStorageService,
+    private val tempDirectory: File? = null,
 ) : AudioGenerationPort {
     private val logger = LoggerFactory.getLogger(javaClass)
 
@@ -30,10 +32,10 @@ class FFmpegAudioGenerationAdapter(
             "Video file not found: $videoPath"
         }
 
-        val tempAudio = File.createTempFile(
-            "audio-$jobId",
-            ".mp3"
-        )
+        val outputDirectory = tempDirectory?.apply {
+            if (!exists() && !mkdirs()) throw IOException("Could not create audio temp directory")
+        }
+        val tempAudio = File.createTempFile("audio-$jobId", ".mp3", outputDirectory)
 
         logger.info(
             "event=audio_temp_created jobId={} tempAudio={}",
@@ -47,6 +49,7 @@ class FFmpegAudioGenerationAdapter(
             sourceVideo.absolutePath
         )
 
+        try {
         val process = ProcessBuilder(
             "ffmpeg",
             "-y",
@@ -100,11 +103,16 @@ class FFmpegAudioGenerationAdapter(
             tempAudio.absolutePath
         )
 
-        return@withContext fileStorageService.saveAsset(
+        fileStorageService.saveAsset(
             jobId = jobId,
             assetType = "audio",
             sourcePath = tempAudio.absolutePath,
             fileName = "$jobId.mp3"
         )
+        } finally {
+            if (tempAudio.exists() && !tempAudio.delete()) {
+                logger.warn("event=audio_temp_cleanup_failed jobId={} path={}", jobId, tempAudio.absolutePath)
+            }
+        }
     }
 }

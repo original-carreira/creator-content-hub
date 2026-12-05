@@ -4,5 +4,6 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class DeleteJobsRequest(
-    val jobIds: List<String>
+    val jobIds: List<String>,
+    val deleteFiles: Boolean = false
 )

@@ -6,6 +6,7 @@ import com.creatorcontenthub.application.port.TranscriptionPort
 import com.creatorcontenthub.domain.exception.JobCanceledException
 import com.creatorcontenthub.domain.exception.TranscriptionTimeoutException
 import com.creatorcontenthub.domain.model.JobStatus
+import com.creatorcontenthub.domain.model.JobSource
 import com.creatorcontenthub.infrastructure.logging.StructuredLogger
 import com.creatorcontenthub.infrastructure.resilience.WhisperConcurrencyLimiter
 import org.slf4j.LoggerFactory
@@ -18,7 +19,9 @@ import java.util.concurrent.TimeUnit
 class WhisperTranscriptionAdapter(
     private val configuredPath: String? = null,
     private val timeoutMinutes: Long = 10,
-    private val jobRepository: JobRepository
+    private val jobRepository: JobRepository,
+    private val localTimeoutMinutes: Long = 15,
+    private val transcriptionRoot: File? = null
 ) : TranscriptionPort {
 
     companion object {
@@ -40,22 +43,29 @@ class WhisperTranscriptionAdapter(
                 throw RuntimeException("Audio file not found: $audioPath")
             }
 
-            val baseDir = audioFile.parentFile?.parentFile ?: audioFile.parentFile
-            val outputDir = File(baseDir, "transcription").apply {
+            require(jobId.matches(Regex("[A-Za-z0-9_-]{1,128}"))) { "Invalid jobId" }
+            val legacyBaseDir = audioFile.parentFile?.parentFile ?: audioFile.parentFile
+            val outputDir = File(transcriptionRoot ?: File(legacyBaseDir, "transcription"), jobId).apply {
                 if (!exists() && !mkdirs()) {
                     throw RuntimeException("Failed to create transcription directory")
                 }
             }
 
-            cleanupPreviousTranscriptions(outputDir, jobId)
+            cleanupPreviousTranscriptions(outputDir, audioFile.nameWithoutExtension)
 
-            val command = listOf(
+            val command = mutableListOf(
                 resolveCommand(),
                 audioPath,
                 "--output_format", "all",
                 "--output_dir", outputDir.absolutePath,
                 "--fp16", "False"
             )
+            val isLocalJob = jobRepository.findById(jobId)?.source == JobSource.LOCAL
+            if (isLocalJob) {
+                command.addAll(listOf("--condition_on_previous_text", "False"))
+            }
+            val effectiveTimeoutMinutes =
+                if (isLocalJob) localTimeoutMinutes else timeoutMinutes
 
             logger.info(
                 "event=transcription_start jobId={} path={} command={}",
@@ -102,7 +112,7 @@ class WhisperTranscriptionAdapter(
 
                 readerThread.start()
 
-                val timeoutMs = TimeUnit.MINUTES.toMillis(timeoutMinutes)
+                val timeoutMs = TimeUnit.MINUTES.toMillis(effectiveTimeoutMinutes)
 
                 while (true) {
 
@@ -149,11 +159,11 @@ class WhisperTranscriptionAdapter(
                         logger.error(
                             "event=transcription_timeout jobId={} timeoutMinutes={}",
                             jobId,
-                            timeoutMinutes
+                            effectiveTimeoutMinutes
                         )
 
                         throw TranscriptionTimeoutException(
-                            "Transcription timed out after $timeoutMinutes minutes"
+                            "Transcription timed out after $effectiveTimeoutMinutes minutes"
                         )
                     }
                 }
@@ -250,12 +260,15 @@ class WhisperTranscriptionAdapter(
         return "whisper"
     }
 
-    private fun cleanupPreviousTranscriptions(directory: File, jobId: String) {
+    private fun cleanupPreviousTranscriptions(directory: File, audioStem: String) {
+        val outputExtensions = setOf("txt", "json", "srt", "vtt", "tsv")
         directory.listFiles { _, name ->
-            name.startsWith(jobId) && name.endsWith(".txt")
+            val file = File(directory, name)
+            file.isFile && file.nameWithoutExtension.startsWith(audioStem) &&
+                file.extension.lowercase() in outputExtensions
         }?.forEach {
             try {
-                it.delete()
+                if (!it.delete()) logger.warn("Could not remove stale transcription output {}", it.name)
             } catch (_: Exception) {
                 // ignore
             }

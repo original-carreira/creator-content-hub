@@ -2,13 +2,17 @@
 <html lang="pt-BR">
 <head>
     <meta charset="UTF-8" />
-    <title>Detalhe do Job</title>
+    <title>Workspace do Job | Creator Content Hub</title>
     <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
 
-<div class="container">
-    <h2>Detalhes do Conteúdo</h2>
+<div class="container workspace-page">
+    <nav class="workspace-navigation" aria-label="Navegação do Workspace">
+        <a href="index.html#meus-jobs">‹ Meus Jobs</a>
+        <a href="index.html#inicio">Início</a>
+    </nav>
+    <h1 class="workspace-page-title">Workspace</h1>
 
     <div id="jobContent">Carregando...</div>
 </div>
@@ -34,6 +38,20 @@
 <script src="content-workspace/search/transcriptSearchController.js"></script>
 
 <script src="content-workspace/export/workspaceExportController.js"></script>
+
+<script src="content-workspace/clip/clipSelectionController.js"></script>
+<script src="content-workspace/selection-collection/selectionCollectionController.js"></script>
+<script src="content-workspace/selection-workspace/selectionWorkspace.js"></script>
+<script src="content-workspace/selection-editing/selectionEditingController.js"></script>
+<script src="content-workspace/clip/clipOperation.js"></script>
+<script src="content-workspace/clip/operationResult.js"></script>
+<script src="content-workspace/clip/clipOperationsController.js"></script>
+<script src="content-workspace/media-operations/mediaOperationsController.js"></script>
+<script src="content-workspace/timeline/timelineRenderer.js"></script>
+<script src="content-workspace/timeline/timelineController.js"></script>
+<script src="content-workspace/timeline/timelineView.js"></script>
+<script src="content-workspace/timeline/timelineWorkspace.js"></script>
+<script src="content-workspace/mediaWorkspace.js"></script>
 
 <script>
 
@@ -107,48 +125,8 @@
     function renderSummaryWorkspace() {
 
         return `
-        <div class="detail-block">
-
-            <div
-                style="
-                    display:flex;
-                    justify-content:space-between;
-                    align-items:center;
-                    margin-bottom:10px;
-                "
-            >
-                <strong>Resumo Gerado</strong>
-
-                <span
-                    style="
-                        font-size:12px;
-                        color:#666;
-                    "
-                >
-                    Síntese do Conteúdo
-                </span>
-            </div>
-
-            <div
-                style="
-                    border:1px solid #ddd;
-                    border-radius:10px;
-                    background:#fafafa;
-                    padding:16px;
-                "
-            >
-                <pre
-                    id="summary"
-                    style="
-                        margin:0;
-                        white-space:pre-wrap;
-                        word-break:break-word;
-                        line-height:1.6;
-                        font-size:14px;
-                        font-family:inherit;
-                    "
-                ></pre>
-            </div>
+        <div class="workspace-summary-card">
+            <pre id="summary" class="workspace-summary-text"></pre>
         </div>
     `;
     }
@@ -170,17 +148,46 @@
         const container = document.getElementById("jobContent");
 
         container.innerHTML = `
-            ${window.WorkspaceHeaderRenderer.renderJobHeader(job)}
+            <header class="workspace-job-context">
+                ${window.WorkspaceHeaderRenderer.renderJobHeader(job)}
+            </header>
 
-            ${window.AudioWorkspaceRenderer.renderAudioWorkspace(
-            workspaceStateApi.workspaceState.assetCollection
-        )}
+            <nav class="workspace-section-navigation" aria-label="Seções do conteúdo">
+                <a href="#workspace-content">Conteúdo</a>
+                <a href="#workspace-summary">Resumo</a>
+                <a id="workspaceMediaButton" href="#workspace-media">Mídia</a>
+            </nav>
 
-            ${window.WorkspaceToolbarRenderer.renderWorkspaceToolbar()}
+            <main class="workspace-main">
+                <section id="workspace-content" class="workspace-section" aria-labelledby="workspace-content-title">
+                    <div class="workspace-section-heading">
+                        <h2 id="workspace-content-title">Conteúdo</h2>
+                        <p>Pesquise na transcrição, selecione trechos e acesse os recursos disponíveis para este Job.</p>
+                    </div>
 
-            ${window.TranscriptRenderer.renderTranscriptWorkspace()}
+                    <div class="workspace-toolbar-panel">
+                        ${window.WorkspaceToolbarRenderer.renderWorkspaceToolbar()}
+                    </div>
 
-                ${renderSummaryWorkspace()}
+                    ${window.TranscriptRenderer.renderTranscriptWorkspace()}
+                </section>
+
+                <section id="workspace-summary" class="workspace-section workspace-summary-section" aria-labelledby="workspace-summary-title">
+                    <div class="workspace-section-heading">
+                        <h2 id="workspace-summary-title">Resumo</h2>
+                        <p>Síntese gerada a partir do conteúdo deste Job.</p>
+                    </div>
+                    ${renderSummaryWorkspace()}
+                </section>
+
+                <section id="workspace-media" class="workspace-section workspace-media-section" aria-labelledby="workspace-media-title">
+                    <div class="workspace-section-heading">
+                        <h2 id="workspace-media-title">Mídia</h2>
+                        <p>Reprodução, timeline e seleções vinculadas a este Job.</p>
+                    </div>
+                    <div id="mediaContent">Carregando mídia...</div>
+                </section>
+            </main>
         `;
 
         window.TranscriptRenderer
@@ -213,27 +220,21 @@
                 workspaceStateApi
             );
 
-        const mediaButton =
-            document.getElementById(
-                "workspaceMediaButton"
-            );
-
-        if (mediaButton) {
-
-            mediaButton.addEventListener(
-                "click",
-                () => {
-
-                    window.open(
-                        `/media.html?jobId=${getJobId()}`,
-                        "_blank"
-                    );
-                }
-            );
-        }
+        window.MediaWorkspace.mount({
+            jobId: getJobId(),
+            containerId: "mediaContent",
+            assets: workspaceStateApi.workspaceState.assets
+        });
 
         document.getElementById("summary").innerText =
             job.summary || "(vazio)";
+
+        if (window.location.hash === "#workspace-media") {
+            window.requestAnimationFrame(() => {
+                document.getElementById("workspace-media")
+                    ?.scrollIntoView({ block: "start" });
+            });
+        }
     }
 
     loadJob();

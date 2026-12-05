@@ -1,127 +1,54 @@
-function renderAudioWorkspace(assetCollection) {
+function renderAudioPlayerWorkspace(asset) {
+    if (!asset) return "";
 
-    const assets =
-        (assetCollection?.assets || [])
-            .filter(asset =>
-                asset.assetId === "mp3"
-            );
-
-    const assetItems = assets
-        .map(asset => {
-
-            const actionItems =
-                (asset.actions || [])
-                    .filter(action =>
-                        action.actionId === "download"
-                    )
-                    .map(action => {
-                        return `
-                <button
-                    type="button"
-                    data-asset-id="${asset.assetId}"
-                    data-action-id="${action.actionId}"
-                    style="
-                        padding:4px 10px;
-                        border:1px solid #ddd;
-                        border-radius:6px;
-                        background:#fff;
-                        cursor:pointer;
-                        font-size:12px;
-                    "
-                >
-                    Download MP3
-                </button>
-            `;
-                    })
-                    .join("");
-
-            return `
-                <li
-                    style="
-                        padding:8px 0;
-                        border-bottom:1px solid #eee;
-                    "
-                >
-                    <div
-                        style="
-                            display:flex;
-                            gap:8px;
-                            margin-top:6px;
-                            flex-wrap:wrap;
-                        "
-                    >
-                        ${actionItems}
-                    </div>
-
-                </li>
-            `;
-        })
-        .join("");
-
+    const jobId = new URLSearchParams(window.location.search).get("jobId");
     return `
         <div class="detail-block">
-
-            <div
-                style="
-                    display:flex;
-                    justify-content:space-between;
-                    align-items:center;
-                    margin-bottom:10px;
-                "
-            >
-                <strong>Audio Workspace</strong>
-
-                <span
-                    style="
-                        font-size:12px;
-                        color:#666;
-                    "
-                >
-                    Derived Asset
-                </span>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+                <strong>Player de áudio</strong>
+                <span style="font-size:12px;color:#666">Áudio vinculado ao Job</span>
             </div>
-
-            <div
-                style="
-                    border:1px solid #ddd;
-                    border-radius:10px;
-                    background:#fafafa;
-                    padding:16px;
-                "
-            >
-
-                ${
-        assets.length === 0
-            ? `
-                            <div
-                                style="
-                                    color:#666;
-                                    font-size:14px;
-                                "
-                            >
-                                Nenhum áudio disponível.
-                            </div>
-                        `
-            : `
-                            <ul
-                                style="
-                                    list-style:none;
-                                    padding:0;
-                                    margin:0;
-                                "
-                            >
-                                ${assetItems}
-                            </ul>
-                        `
-    }
-
+            <audio controls preload="metadata" style="width:100%">
+                <source src="/jobs/${encodeURIComponent(jobId)}/assets/${encodeURIComponent(asset.assetId)}/stream">
+                Seu navegador não suporta áudio HTML5.
+            </audio>
+            <div id="mediaPlaybackStatus" role="status" aria-live="polite" style="min-height:1.4em;font-size:13px;color:#666">Preparando reprodução…</div>
+            <div style="display:flex;gap:16px;flex-wrap:wrap;margin:8px 0">
+                <span id="videoCurrentTimeDisplay">Tempo atual: 00:00:00</span>
+                <span id="videoDurationDisplay">Duração: carregando...</span>
             </div>
-
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0">
+                <input id="videoSeekInput" type="text" placeholder="30, 1:30 ou 00:01:30" aria-label="Ir para o tempo">
+                <button type="button" id="videoSeekButton">Ir para o tempo</button>
+                <span id="videoSeekFeedback" role="status" aria-live="polite"></span>
+            </div>
+            <div style="margin:12px 0">
+                <strong>Timeline sonora</strong>
+                ${window.TimelineWorkspace.renderTimeline({ videoAsset: asset, videoElement: null })}
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:12px 0">
+                <button type="button" id="clipMarkInButton">Marcar início</button>
+                <button type="button" id="clipMarkOutButton">Marcar fim</button>
+                <button type="button" id="clipClearSelectionButton">Limpar seleção</button>
+                <button type="button" id="clipSaveSelectionButton">Salvar seleção</button>
+            </div>
+            <div id="clipSelectionDisplay" aria-live="polite">Seleção atual | Início: -- | Fim: -- | Duração: --</div>
+            <section aria-labelledby="materializedSelectionsHeading" style="margin-top:16px">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+                    <strong id="materializedSelectionsHeading">Seleções</strong>
+                    <button type="button" id="clearAllMaterializedSelectionsButton" disabled>Limpar todas</button>
+                </div>
+                <div role="table" aria-label="Seleções de áudio" style="margin-top:8px">
+                    <div id="materializedSelectionsList" role="rowgroup" aria-live="polite">
+                        <div role="row" style="padding:8px 0;color:#666;font-size:13px">
+                            <span role="cell">Nenhuma seleção salva.</span>
+                        </div>
+                    </div>
+                </div>
+                <div id="materializedSelectionExportFeedback" role="status" aria-live="polite" style="margin-top:8px;font-size:13px"></div>
+            </section>
         </div>
     `;
 }
 
-window.AudioWorkspaceRenderer = {
-
-    renderAudioWorkspace
-};
+window.AudioWorkspaceRenderer = { renderAudioPlayerWorkspace };

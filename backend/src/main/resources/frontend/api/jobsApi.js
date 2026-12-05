@@ -52,7 +52,7 @@ async function searchJobs(query) {
     return await res.json();
 }
 
-async function deleteJobs(jobIds = []) {
+async function deleteJobs(jobIds = [], deleteFiles = false) {
 
     const res = await fetch("/jobs/delete", {
         method: "POST",
@@ -60,15 +60,17 @@ async function deleteJobs(jobIds = []) {
             "Content-Type": "application/json"
         },
         body: JSON.stringify({
-            jobIds
+            jobIds,
+            deleteFiles
         })
     });
 
-    if (!res.ok) {
-        throw new Error("Erro ao deletar jobs");
+    const result = await res.json();
+    if (!res.ok || !result.success) {
+        throw new Error(result.error?.message || "Erro ao deletar jobs");
     }
 
-    return await res.json();
+    return result;
 }
 
 async function ingestYoutube(url) {
@@ -87,6 +89,14 @@ async function ingestYoutube(url) {
         throw new Error("Erro ao iniciar ingestão");
     }
 
+    return await res.json();
+}
+
+async function ingestLocalMedia(file) {
+    const body = new FormData();
+    body.append("file", file);
+    const res = await fetch("/ingest/local", { method: "POST", body });
+    if (!res.ok) throw new Error("Erro ao iniciar ingestão local");
     return await res.json();
 }
 
@@ -150,6 +160,7 @@ window.JobsApi = {
     searchJobs,
     deleteJobs,
     ingestYoutube,
+    ingestLocalMedia,
     createMediaNavigationContext,
     getMediaNavigationContextByAsset
 };
