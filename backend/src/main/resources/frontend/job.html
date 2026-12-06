@@ -81,8 +81,9 @@
             const job =
                 jobData.data;
 
-            const transcript =
-                await loadTranscript(jobId);
+            const transcript = job.videoWithoutAudio
+                ? { data: null }
+                : await loadTranscript(jobId);
 
             workspaceStateApi.setTranscript(
                 transcript.data
@@ -165,19 +166,22 @@
                         <p>Pesquise na transcrição, selecione trechos e acesse os recursos disponíveis para este Job.</p>
                     </div>
 
-                    <div class="workspace-toolbar-panel">
-                        ${window.WorkspaceToolbarRenderer.renderWorkspaceToolbar()}
-                    </div>
-
-                    ${window.TranscriptRenderer.renderTranscriptWorkspace()}
+                    ${job.videoWithoutAudio
+                        ? `<div class="workspace-empty-state" role="status">Este vídeo não contém faixa de áudio. Transcrição, busca no texto e exportações de texto não se aplicam.</div>`
+                        : `<div class="workspace-toolbar-panel">
+                                ${window.WorkspaceToolbarRenderer.renderWorkspaceToolbar()}
+                           </div>
+                           ${window.TranscriptRenderer.renderTranscriptWorkspace()}`}
                 </section>
 
                 <section id="workspace-summary" class="workspace-section workspace-summary-section" aria-labelledby="workspace-summary-title">
                     <div class="workspace-section-heading">
                         <h2 id="workspace-summary-title">Resumo</h2>
-                        <p>Síntese gerada a partir do conteúdo deste Job.</p>
+                        <p>${job.videoWithoutAudio ? "Não aplicável a vídeos sem faixa de áudio." : "Síntese gerada a partir do conteúdo deste Job."}</p>
                     </div>
-                    ${renderSummaryWorkspace()}
+                    ${job.videoWithoutAudio
+                        ? `<div class="workspace-empty-state" role="status">Resumo não gerado: este vídeo não contém faixa de áudio.</div>`
+                        : renderSummaryWorkspace()}
                 </section>
 
                 <section id="workspace-media" class="workspace-section workspace-media-section" aria-labelledby="workspace-media-title">
@@ -190,30 +194,32 @@
             </main>
         `;
 
-        window.TranscriptRenderer
-            .renderTranscriptSegments(
+        if (!job.videoWithoutAudio) {
+            window.TranscriptRenderer
+                .renderTranscriptSegments(
 
                 workspaceStateApi
                     .workspaceState
                     .transcript
                     ?.segments || []
-            );
+                );
 
-        window.TranscriptSearchController
-            .bindTranscriptSearch(
-                workspaceStateApi
-            );
+            window.TranscriptSearchController
+                .bindTranscriptSearch(
+                    workspaceStateApi
+                );
 
-        window.TranscriptRenderer
-            .bindRangeActions();
+            window.TranscriptRenderer
+                .bindRangeActions();
 
-        window.TranscriptRenderer
-            .bindClearRangesAction();
+            window.TranscriptRenderer
+                .bindClearRangesAction();
 
-        window.WorkspaceExportController
-            .bindWorkspaceExports(
-                workspaceStateApi
-            );
+            window.WorkspaceExportController
+                .bindWorkspaceExports(
+                    workspaceStateApi
+                );
+        }
 
         window.AssetActionController
             .bindAssetActions(
@@ -226,8 +232,9 @@
             assets: workspaceStateApi.workspaceState.assets
         });
 
-        document.getElementById("summary").innerText =
-            job.summary || "(vazio)";
+        if (!job.videoWithoutAudio) {
+            document.getElementById("summary").innerText = job.summary || "(vazio)";
+        }
 
         if (window.location.hash === "#workspace-media") {
             window.requestAnimationFrame(() => {

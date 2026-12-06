@@ -52,6 +52,15 @@ async function searchJobs(query) {
     return await res.json();
 }
 
+async function apiErrorMessage(res, fallback) {
+    try {
+        const payload = await res.json();
+        return payload?.error?.message || fallback;
+    } catch (_error) {
+        return fallback;
+    }
+}
+
 async function deleteJobs(jobIds = [], deleteFiles = false) {
 
     const res = await fetch("/jobs/delete", {
@@ -86,17 +95,19 @@ async function ingestYoutube(url) {
     });
 
     if (!res.ok) {
-        throw new Error("Erro ao iniciar ingestão");
+        throw new Error(await apiErrorMessage(res, "Erro ao iniciar ingestão"));
     }
 
     return await res.json();
 }
 
-async function ingestLocalMedia(file) {
+async function ingestLocalMedia(file, { signal } = {}) {
     const body = new FormData();
     body.append("file", file);
-    const res = await fetch("/ingest/local", { method: "POST", body });
-    if (!res.ok) throw new Error("Erro ao iniciar ingestão local");
+    const res = await fetch("/ingest/local", { method: "POST", body, signal });
+    if (!res.ok) {
+        throw new Error(await apiErrorMessage(res, "Erro ao iniciar ingestão local"));
+    }
     return await res.json();
 }
 

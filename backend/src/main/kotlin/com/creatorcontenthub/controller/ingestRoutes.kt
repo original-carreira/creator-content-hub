@@ -21,6 +21,7 @@ import io.ktor.server.request.*
 import io.ktor.server.response.respond
 import io.ktor.server.routing.*
 import io.ktor.http.content.*
+import kotlinx.coroutines.CancellationException
 
 fun Route.ingestRoutes(
     useCase: IngestYoutubeUseCase,
@@ -50,6 +51,8 @@ fun Route.ingestRoutes(
                 return@post
             }
             call.respondSuccess(result)
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: IllegalArgumentException) {
             call.respondError(HttpStatusCode.BadRequest, ex.message ?: "Invalid file")
         } catch (ex: LocalMediaInspectionUnavailableException) {

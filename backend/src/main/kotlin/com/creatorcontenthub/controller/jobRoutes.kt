@@ -85,7 +85,12 @@ fun Route.jobRoutes(
                     jobAssets.any { it.assetType == AssetType.VIDEO }
                 } else {
                     !job.videoPath.isNullOrBlank()
-                }
+                },
+            videoWithoutAudio = job.source == JobSource.LOCAL &&
+                job.status == com.creatorcontenthub.domain.model.JobStatus.DONE &&
+                job.stage == com.creatorcontenthub.domain.model.JobStage.COMPLETED &&
+                jobAssets.any { it.assetType == AssetType.VIDEO } &&
+                job.audioPath.isNullOrBlank()
         )
 
         call.respondSuccess(response)

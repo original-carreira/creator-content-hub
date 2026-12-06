@@ -1,6 +1,7 @@
 package com.creatorcontenthub.application.pipeline
 
 import com.creatorcontenthub.application.port.JobRepository
+import com.creatorcontenthub.domain.model.JobSource
 import com.creatorcontenthub.domain.model.JobStage
 import com.creatorcontenthub.domain.model.JobState
 import com.creatorcontenthub.infrastructure.runtime.RuntimeEvent
@@ -49,6 +50,8 @@ class JobProcessor(
         )
 
         for (step in executableSteps) {
+
+            if (!shouldExecuteStep(current.stage, step.supportedStage)) continue
 
             val stageBefore = current.stage
             val startedAt = System.currentTimeMillis()
@@ -131,7 +134,10 @@ class JobProcessor(
                 event = "job_completed",
                 stage = current.stage.name,
                 status = current.status.name,
-                message = "Pipeline completed"
+                message = if (current.source == JobSource.LOCAL &&
+                    current.stage == JobStage.COMPLETED && current.videoPath != null && current.audioPath == null) {
+                    "Vídeo sem faixa de áudio processado; geração de áudio, transcrição e resumo não aplicáveis."
+                } else "Pipeline completed"
             )
         )
 

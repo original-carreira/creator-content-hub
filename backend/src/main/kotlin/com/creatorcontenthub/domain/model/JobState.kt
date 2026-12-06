@@ -70,20 +70,24 @@ data class JobState(
                 "COMPLETED stage requires DONE status"
             }
 
-            require(!transcription.isNullOrBlank()) {
-                "COMPLETED stage requires transcription"
-            }
+            val localVideoWithoutAudio = source == JobSource.LOCAL &&
+                !videoPath.isNullOrBlank() && audioPath.isNullOrBlank()
+            if (!localVideoWithoutAudio) {
+                require(!transcription.isNullOrBlank()) {
+                    "COMPLETED stage requires transcription"
+                }
 
-            require(!summary.isNullOrBlank()) {
-                "COMPLETED stage requires summary"
-            }
+                require(!summary.isNullOrBlank()) {
+                    "COMPLETED stage requires summary"
+                }
 
-            require(!transcriptionPath.isNullOrBlank()) {
-                "COMPLETED stage requires transcriptionPath"
-            }
+                require(!transcriptionPath.isNullOrBlank()) {
+                    "COMPLETED stage requires transcriptionPath"
+                }
 
-            require(!summaryPath.isNullOrBlank()) {
-                "COMPLETED stage requires summaryPath"
+                require(!summaryPath.isNullOrBlank()) {
+                    "COMPLETED stage requires summaryPath"
+                }
             }
         }
 

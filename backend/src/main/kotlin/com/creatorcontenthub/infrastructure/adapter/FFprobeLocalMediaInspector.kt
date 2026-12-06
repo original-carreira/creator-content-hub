@@ -5,6 +5,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import com.creatorcontenthub.application.port.LocalMediaAudioTrackInspector
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -17,12 +18,30 @@ data class LocalMediaInspection(
     val videoCodecs: List<String>,
     val audioCodecs: List<String>,
     val audioDecodeSamplePassed: Boolean,
-    val hasVisualVideo: Boolean
+    val hasVisualVideo: Boolean,
+    val hasAudio: Boolean
 )
 
 class LocalMediaInspectionUnavailableException(message: String, cause: Throwable) : RuntimeException(message, cause)
 
-class FFprobeLocalMediaInspector {
+class FFprobeLocalMediaInspector : LocalMediaAudioTrackInspector {
+
+    override fun hasAudioTrack(file: File): Boolean {
+        require(file.isFile && file.length() > 0L) { "O arquivo de mídia está ausente ou vazio." }
+        val output = runCommand(
+            command = listOf(
+                "ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json",
+                file.absolutePath
+            ),
+            timeoutSeconds = 20,
+            failureMessage = "Não foi possível identificar as faixas da mídia com FFprobe."
+        )
+        val root = try { Json.parseToJsonElement(output).jsonObject }
+        catch (_: Exception) { throw IllegalArgumentException("As faixas do arquivo não puderam ser identificadas.") }
+        return root["streams"]?.jsonArray.orEmpty().any {
+            it.jsonObject["codec_type"]?.jsonPrimitive?.content == "audio"
+        }
+    }
 
     fun inspect(file: File): LocalMediaInspection {
         require(file.isFile && file.length() > 0L) {
@@ -65,8 +84,8 @@ class FFprobeLocalMediaInspector {
             isVideo && !isEmbeddedCover
         }
 
-        require(audio.isNotEmpty()) {
-            "Formato identificado ($container), mas o arquivo não contém faixa de áudio para transcrição."
+        require(video.isNotEmpty() || audio.isNotEmpty()) {
+            "Formato identificado ($container), mas o arquivo não contém faixa de áudio nem vídeo."
         }
 
         val audioCodecs = audio.mapNotNull { stream ->
@@ -78,22 +97,25 @@ class FFprobeLocalMediaInspector {
                 else -> null
             }
         }
-        require(audioCodecs.isNotEmpty()) {
+        require(audio.isEmpty() || audioCodecs.isNotEmpty()) {
             "Container identificado ($container), mas o codec de áudio não pôde ser identificado."
         }
 
-        val decodeOutput = runCommand(
-            command = listOf(
-                "ffmpeg", "-hide_banner", "-loglevel", "error",
-                "-i", file.absolutePath,
-                "-map", "0:a:0", "-t", "1", "-f", "null", "-"
-            ),
-            timeoutSeconds = 20,
-            failureMessage = "O FFmpeg não conseguiu verificar a faixa de áudio."
-        )
-        require(decodeOutput.isBlank()) {
-            "Formato identificado ($container), mas o FFmpeg não conseguiu decodificar uma amostra de áudio: ${decodeOutput.take(500)}"
-        }
+        val audioDecodeSamplePassed = if (audio.isNotEmpty()) {
+            val decodeOutput = runCommand(
+                command = listOf(
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-i", file.absolutePath,
+                    "-map", "0:a:0", "-t", "1", "-f", "null", "-"
+                ),
+                timeoutSeconds = 20,
+                failureMessage = "O FFmpeg não conseguiu verificar a faixa de áudio."
+            )
+            require(decodeOutput.isBlank()) {
+                "Formato identificado ($container), mas o FFmpeg não conseguiu decodificar uma amostra de áudio: ${decodeOutput.take(500)}"
+            }
+            true
+        } else false
 
         return LocalMediaInspection(
             container = container,
@@ -106,8 +128,9 @@ class FFprobeLocalMediaInspector {
                 if (tag.isNullOrBlank()) codec else "$codec ($tag)"
             },
             audioCodecs = audioCodecs,
-            audioDecodeSamplePassed = true,
-            hasVisualVideo = video.isNotEmpty()
+            audioDecodeSamplePassed = audioDecodeSamplePassed,
+            hasVisualVideo = video.isNotEmpty(),
+            hasAudio = audio.isNotEmpty()
         )
     }
 

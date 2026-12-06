@@ -85,6 +85,7 @@ function validateSubsystemBootstrap() {
 let activeJobId = null;
 let activeDetailsJobId = null;
 let activeRuntimeStream = null;
+let activeLocalUploadController = null;
 let jobsRefreshTimeout = null;
 let pollingActive = true;
 let ingestInterval = null;
@@ -1575,12 +1576,14 @@ async function ingest() {
     statusEl.innerText = "Enviando para processamento...";
 
     try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 8000);
-
-        const data = file ? await jobsApi.ingestLocalMedia(file) : await jobsApi.ingestYoutube(url);
-
-        clearTimeout(timeout);
+        let data;
+        if (file) {
+            const controller = new AbortController();
+            activeLocalUploadController = controller;
+            data = await jobsApi.ingestLocalMedia(file, { signal: controller.signal });
+        } else {
+            data = await jobsApi.ingestYoutube(url);
+        }
 
         if (!data?.data?.jobId) {
             throw new Error("Resposta inválida do servidor");
@@ -1734,11 +1737,13 @@ async function ingest() {
         console.error("Erro no ingest:", err);
 
         if (err.name === "AbortError") {
-            statusEl.innerText = "Timeout ao iniciar ingestão";
+            statusEl.innerText = file ? "Upload cancelado" : "Solicitação cancelada";
         } else {
-            statusEl.innerText = "Erro ao processar URL";
+            statusEl.innerText = err.message ||
+                (file ? "Erro ao iniciar ingestão local" : "Erro ao processar URL");
         }
     } finally {
+        activeLocalUploadController = null;
         button.disabled = false;
         urlInput.disabled = false;
     }
@@ -2084,6 +2089,12 @@ async function loadJobs() {
 }
 
 async function stopPolling() {
+
+    if (activeLocalUploadController) {
+        activeLocalUploadController.abort();
+        activeLocalUploadController = null;
+        return;
+    }
 
     if (activeJobId) {
 

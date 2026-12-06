@@ -260,6 +260,17 @@ fun Application.module() {
     val fileStorageService = FileStorageService(storagePaths.jobs.absolutePath)
     val thumbnailGenerator = FFmpegThumbnailGenerator(fileStorageService)
 
+    val audioGenerationTimeoutSeconds = System.getenv("FFMPEG_AUDIO_GENERATION_TIMEOUT_SECONDS")
+        ?.takeIf { it.isNotBlank() }
+        ?.toLong()
+        ?: environment.config.propertyOrNull("app.ffmpeg.audioGenerationTimeoutSeconds")
+            ?.getString()
+            ?.toLong()
+        ?: 21_600L
+    require(audioGenerationTimeoutSeconds > 0) {
+        "FFMPEG_AUDIO_GENERATION_TIMEOUT_SECONDS must be greater than zero"
+    }
+
     val runtimeEventBus = RuntimeEventBus()
 
     val videoIngestionAdapter = YtDlpVideoIngestionAdapter(
@@ -273,7 +284,8 @@ fun Application.module() {
 
     val audioGenerationAdapter = FFmpegAudioGenerationAdapter(
         fileStorageService = fileStorageService,
-        tempDirectory = storagePaths.temp
+        tempDirectory = storagePaths.temp,
+        processTimeoutSeconds = audioGenerationTimeoutSeconds
     )
 
     val videoClipExportAdapter =
@@ -323,7 +335,8 @@ fun Application.module() {
     val generateAudioStep = GenerateAudioStep(
         audioGenerationPort = audioGenerationAdapter,
         jobRepository = jobRepository,
-        assetRegistrationService = assetRegistrationService
+        assetRegistrationService = assetRegistrationService,
+        localMediaAudioTrackInspector = FFprobeLocalMediaInspector()
     )
 
     val transcriptionStep = TranscriptionStep(

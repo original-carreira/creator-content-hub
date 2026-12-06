@@ -13,5 +13,6 @@ data class JobResponse(
     val title: String? = null,
     val thumbnailUrl: String? = null,
     val audioAvailable: Boolean = false,
-    val videoAvailable: Boolean = false
+    val videoAvailable: Boolean = false,
+    val videoWithoutAudio: Boolean = false
 )
