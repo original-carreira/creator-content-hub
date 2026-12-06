@@ -243,6 +243,7 @@ fun Application.module() {
         )
 
     val ingestionMetrics = IngestionMetrics()
+    val ingestionMicrometerMetrics = com.creatorcontenthub.infrastructure.metrics.IngestionMicrometerMetrics()
 
     val ytDlpPath = environment.config
         .propertyOrNull("ytDlp.path")
@@ -258,6 +259,7 @@ fun Application.module() {
         storagePaths.temp, storagePaths.video).forEach { it.mkdirs() }
 
     val fileStorageService = FileStorageService(storagePaths.jobs.absolutePath)
+    fileStorageService.recoverPendingJobDeletions { jobRepository.findById(it) != null }
     val thumbnailGenerator = FFmpegThumbnailGenerator(fileStorageService)
 
     val audioGenerationTimeoutSeconds = System.getenv("FFMPEG_AUDIO_GENERATION_TIMEOUT_SECONDS")
@@ -382,7 +384,9 @@ fun Application.module() {
         jobProcessor = jobProcessor,
         retryPolicy = retryPolicy,
         retryDecisionResolver = retryDecisionResolver,
-        runtimeEventBus = runtimeEventBus
+        runtimeEventBus = runtimeEventBus,
+        ingestionMetrics = ingestionMetrics,
+        micrometerMetrics = ingestionMicrometerMetrics
     )
 
     val orphanRecoveryWorker = OrphanRecoveryWorker(
@@ -430,15 +434,16 @@ fun Application.module() {
         assets = assetRegistrationService,
         assetRepository = assetRepository,
         thumbnailGenerator = thumbnailGenerator,
-        mediaInspector = FFprobeLocalMediaInspector()
+        mediaInspector = FFprobeLocalMediaInspector(),
+        metrics = ingestionMetrics,
+        micrometer = ingestionMicrometerMetrics
     )
 
     val cancelJobUseCase = CancelJobUseCase(jobRepository)
 
     val resumeJobUseCase = ResumeJobUseCase(
         repository = jobRepository,
-        jobProcessor = jobProcessor,
-        scope = applicationScope
+        queueRepository = jobQueueRepository
     )
 
     environment.monitor.subscribe(ApplicationStopped) {

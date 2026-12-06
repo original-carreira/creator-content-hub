@@ -13,6 +13,8 @@ import java.io.InputStream
 import java.io.File
 import java.util.UUID
 import org.slf4j.LoggerFactory
+import com.creatorcontenthub.infrastructure.metrics.IngestionMetrics
+import com.creatorcontenthub.infrastructure.metrics.IngestionMicrometerMetrics
 
 class IngestLocalMediaUseCase(
     private val jobs: JobRepository,
@@ -21,7 +23,9 @@ class IngestLocalMediaUseCase(
     private val assets: AssetRegistrationService,
     private val assetRepository: AssetRepository,
     private val thumbnailGenerator: FFmpegThumbnailGenerator,
-    private val mediaInspector: FFprobeLocalMediaInspector
+    private val mediaInspector: FFprobeLocalMediaInspector,
+    private val metrics: IngestionMetrics = IngestionMetrics(),
+    private val micrometer: IngestionMicrometerMetrics = IngestionMicrometerMetrics()
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
 
@@ -29,6 +33,8 @@ class IngestLocalMediaUseCase(
         val jobId = UUID.randomUUID().toString()
         var persisted = false
         var assetId: String? = null
+        val startedAt = System.currentTimeMillis()
+        var queued = false
         try {
             val path = storage.saveUploadedMedia(jobId, input, fileName)
             val mediaInfo = mediaInspector.inspect(File(path))
@@ -68,12 +74,20 @@ class IngestLocalMediaUseCase(
                     createdAt = System.currentTimeMillis()
                 )
             )
+            queued = true
+            metrics.incrementStarted()
+            micrometer.incrementStarted()
             return IngestYoutubeResponse(jobId, "QUEUED", JobStage.DOWNLOADED.name)
         } catch (ex: Exception) {
             assetId?.let { runCatching { assetRepository.delete(it) } }
             if (persisted) runCatching { jobs.delete(jobId) }
             runCatching { storage.deleteJobFiles(jobId) }
             throw ex
+        } finally {
+            micrometer.recordLocalIngestion(
+                if (queued) "queued" else "failed",
+                System.currentTimeMillis() - startedAt
+            )
         }
     }
 }

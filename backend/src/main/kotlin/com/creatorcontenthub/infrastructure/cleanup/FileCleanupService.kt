@@ -1,7 +1,9 @@
 package com.creatorcontenthub.infrastructure.cleanup
 
 import org.slf4j.LoggerFactory
+import com.creatorcontenthub.infrastructure.storage.ActiveFileLeases
 import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -12,6 +14,10 @@ class FileCleanupService(
 
     private val logger = LoggerFactory.getLogger(javaClass)
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
+
+    init {
+        require(ttlHours > 0) { "Temporary file TTL must be positive" }
+    }
 
     fun start() {
         scheduler.scheduleAtFixedRate(
@@ -43,28 +49,26 @@ class FileCleanupService(
         }
     }
 
-    private fun cleanup() {
+    internal fun cleanupNow() {
         val now = System.currentTimeMillis()
         val ttlMillis = ttlHours * 60 * 60 * 1000
-
-        val dirs = listOf(
-            File("$baseDir/audio"),
-            File("$baseDir/transcription"),
-            File("$baseDir/temp")
+        val root = File(baseDir).absoluteFile.normalize()
+        val tempRoot = File(root, "temp").absoluteFile.normalize()
+        if (!tempRoot.isDirectory || Files.isSymbolicLink(tempRoot.toPath())) return
+        val knownTemporaryFile = Regex(
+            "(?:audio-.*\\.mp3|selection-(?:clip-.*\\.mp4|audio-.*\\.mp3)|browser-playback-.*\\.mp4)"
         )
 
-        dirs.forEach { dir ->
-            if (!dir.exists()) return@forEach
-
-            dir.listFiles()?.forEach { file ->
-                val age = now - file.lastModified()
-
-                if (age > ttlMillis) {
-                    if (file.delete()) {
-                        logger.info("event=file_deleted path={}", file.absolutePath)
-                    }
-                }
+        tempRoot.listFiles()?.forEach { file ->
+            if (!file.isFile || Files.isSymbolicLink(file.toPath()) || !knownTemporaryFile.matches(file.name)) return@forEach
+            if (now - file.lastModified() <= ttlMillis || ActiveFileLeases.isLeased(file)) return@forEach
+            if (file.delete()) {
+                logger.info("event=temp_file_deleted path={}", file.absolutePath)
+            } else {
+                logger.warn("event=temp_file_cleanup_deferred path={}", file.absolutePath)
             }
         }
     }
+
+    private fun cleanup() = cleanupNow()
 }

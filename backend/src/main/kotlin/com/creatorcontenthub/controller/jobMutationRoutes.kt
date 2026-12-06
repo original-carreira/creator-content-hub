@@ -7,6 +7,7 @@ import com.creatorcontenthub.application.usecase.JobDeletionException
 import com.creatorcontenthub.application.usecase.BatchJobDeletionException
 import com.creatorcontenthub.infrastructure.http.respondError
 import com.creatorcontenthub.infrastructure.http.respondSuccess
+import com.creatorcontenthub.infrastructure.storage.FileInUseException
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.routing.*
 import io.ktor.server.application.*
@@ -31,12 +32,15 @@ fun Route.jobMutationRoutes(
         try {
             deleteJobUseCase.execute(jobId, deleteFiles)
         } catch (exception: JobDeletionException) {
-            val message = if (exception.failedPhase == "database") {
-                "Files ${if (deleteFiles) "were removed" else "were preserved"}, but database records for Job $jobId were not deleted."
-            } else {
-                "Database records for Job $jobId were not deleted because local file removal failed."
+            var cause: Throwable? = exception
+            var busy = false
+            while (cause != null) {
+                if (cause is FileInUseException) { busy = true; break }
+                cause = cause.cause
             }
-            call.respondError(HttpStatusCode.InternalServerError, message, "JOB_DELETE_PARTIAL")
+            val status = if (exception.failedPhase == "active" || busy) HttpStatusCode.Conflict else HttpStatusCode.InternalServerError
+            val message = deletionMessage(exception, busy)
+            call.respondError(status, message, "JOB_DELETE_PARTIAL")
             return@delete
         }
 
@@ -55,27 +59,40 @@ fun Route.jobMutationRoutes(
         try {
             deleteJobsUseCase.execute(request.jobIds, request.deleteFiles)
         } catch (exception: BatchJobDeletionException) {
-            val phaseMessage = if (exception.failedPhase == "database") {
-                "Files may have been removed for Job ${exception.jobId}, but its database records remain."
-            } else {
-                "Local file removal failed for Job ${exception.jobId}; its database records remain."
-            }
+            val busy = hasActiveFileLease(exception)
+            val status = if (exception.failedPhase == "active" || busy) HttpStatusCode.Conflict else HttpStatusCode.InternalServerError
+            val phaseMessage = deletionMessage(exception, busy)
             call.respondError(
-                HttpStatusCode.InternalServerError,
-                "${exception.completedJobs} Job(s) were fully deleted before the failure. $phaseMessage",
+                status,
+                "${exception.completedJobs} Job(s) foram excluídos antes da falha. $phaseMessage",
                 "JOB_DELETE_PARTIAL"
             )
             return@post
         } catch (exception: JobDeletionException) {
-            val message = if (exception.failedPhase == "database") {
-                "Local files may have been removed for Job ${exception.jobId}, but its database records remain."
-            } else {
-                "Could not remove local files for Job ${exception.jobId}; its database records remain."
-            }
-            call.respondError(HttpStatusCode.InternalServerError, message, "JOB_DELETE_PARTIAL")
+            val busy = hasActiveFileLease(exception)
+            val status = if (exception.failedPhase == "active" || busy) HttpStatusCode.Conflict else HttpStatusCode.InternalServerError
+            call.respondError(status, deletionMessage(exception, busy), "JOB_DELETE_PARTIAL")
             return@post
         }
 
         call.respondSuccess(mapOf("deletedCount" to request.jobIds.size))
     }
+}
+
+private fun hasActiveFileLease(exception: Throwable): Boolean {
+    var cause: Throwable? = exception
+    while (cause != null) {
+        if (cause is FileInUseException) return true
+        cause = cause.cause
+    }
+    return false
+}
+
+private fun deletionMessage(exception: JobDeletionException, busy: Boolean): String = when {
+    exception.failedPhase == "active" -> "O Job ${exception.jobId} está em processamento. Aguarde sua conclusão e tente novamente."
+    busy -> "Os arquivos do Job ${exception.jobId} estão em uso por uma transmissão ou conversão. Aguarde o término e tente novamente."
+    exception.failedPhase == "files" -> "Não foi possível preparar os arquivos locais do Job ${exception.jobId}; os registros do banco foram preservados."
+    exception.failedPhase == "database" -> "Não foi possível excluir o Job ${exception.jobId} do banco. Os arquivos foram restaurados."
+    exception.failedPhase == "recovery" -> "A exclusão do Job ${exception.jobId} falhou e a restauração dos arquivos ficou pendente. Os dados foram mantidos para recuperação automática."
+    else -> "Não foi possível concluir a exclusão do Job ${exception.jobId}. Os dados foram preservados."
 }

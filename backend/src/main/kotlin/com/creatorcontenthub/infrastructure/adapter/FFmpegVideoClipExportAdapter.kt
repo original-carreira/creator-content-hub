@@ -12,6 +12,7 @@ import org.slf4j.LoggerFactory
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import com.creatorcontenthub.infrastructure.storage.ActiveFileLeases
 
 class FFmpegVideoClipExportAdapter(
     private val tempDirectory: File,
@@ -26,7 +27,7 @@ class FFmpegVideoClipExportAdapter(
         sourceVideo: File,
         startTime: Double,
         endTime: Double
-    ): File = withContext(Dispatchers.IO) {
+    ): File = ActiveFileLeases.withLease(sourceVideo) { withContext(Dispatchers.IO) {
 
         if (
             !sourceVideo.isFile ||
@@ -69,6 +70,8 @@ class FFmpegVideoClipExportAdapter(
         }
 
         outputFile.deleteOnExit()
+        val outputLease = ActiveFileLeases.acquire(outputFile)
+            ?: throw VideoClipExportProcessingException("Could not protect the temporary MP4")
 
         try {
             val duration = endTime - startTime
@@ -123,8 +126,10 @@ class FFmpegVideoClipExportAdapter(
         } catch (exception: Exception) {
             outputFile.delete()
             throw exception
+        } finally {
+            outputLease.close()
         }
-    }
+    } }
 
     private suspend fun probeDuration(
         sourceVideo: File

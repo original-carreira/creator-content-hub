@@ -1,6 +1,12 @@
 package com.creatorcontenthub.infrastructure.storage
 
 import java.io.File
+import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Properties
+import java.util.UUID
 
 class FileStorageService(
     private val baseDir: String = File(
@@ -88,69 +94,202 @@ class FileStorageService(
     }
 
     fun deleteJobFiles(jobId: String, assetIds: List<String> = emptyList()) {
+        stageJobFilesForDeletion(jobId, assetIds).commit()
+    }
+
+    fun stageJobFilesForDeletion(jobId: String, assetIds: List<String> = emptyList()): StagedJobFileDeletion {
         require(jobId.matches(Regex("[A-Za-z0-9_-]{1,128}"))) { "Invalid jobId" }
         val jobsRoot = File(baseDir).absoluteFile.normalize()
-        require(!java.nio.file.Files.isSymbolicLink(jobsRoot.toPath())) { "Refusing to delete through a symbolic-link root" }
-        val target = File(jobsRoot, jobId).absoluteFile.normalize()
-        require(target.parentFile == jobsRoot && target.name == jobId) { "Job path escapes storage root" }
-        if (target.exists()) {
-            require(!java.nio.file.Files.isSymbolicLink(target.toPath())) { "Refusing to delete a symbolic link" }
-            target.walkTopDown().filter { java.nio.file.Files.isSymbolicLink(it.toPath()) }
-                .forEach { throw IllegalStateException("Refusing to delete a job directory containing symbolic links") }
-            if (!target.deleteRecursively()) throw IllegalStateException("Could not delete local files for job $jobId")
+        val root = jobsRoot.parentFile.absoluteFile.normalize()
+        require(!Files.isSymbolicLink(jobsRoot.toPath())) { "Refusing to delete through a symbolic-link root" }
+        val targets = listJobFiles(root, jobsRoot, jobId, assetIds)
+        val fileLease = ActiveFileLeases.acquireExclusive(targets)
+            ?: throw FileInUseException("Job files are currently being streamed or processed")
+
+        val recoveryRoot = File(root, ".job-deletion-recovery")
+        if (Files.isSymbolicLink(recoveryRoot.toPath())) {
+            fileLease.close()
+            throw IOException("Refusing to use a symbolic-link recovery directory")
+        }
+        val transactionRoot = File(recoveryRoot, "pending-$jobId-${UUID.randomUUID()}")
+        if (!transactionRoot.mkdirs()) {
+            fileLease.close()
+            throw IOException("Could not create a recoverable deletion workspace")
         }
 
-        val videoRoot = File(jobsRoot.parentFile, "video").absoluteFile.normalize()
-        if (!java.nio.file.Files.isSymbolicLink(videoRoot.toPath())) {
-            videoRoot.listFiles()?.filter { it.isFile && it.name.startsWith("$jobId.") }?.forEach { file ->
-                require(!java.nio.file.Files.isSymbolicLink(file.toPath())) { "Refusing to delete a symbolic link" }
-                if (!file.delete()) throw IllegalStateException("Could not delete original media file ${file.name}")
-            }
+        val moves = targets.mapIndexed { index, source ->
+            DeletionMove(source, File(transactionRoot, "payload${File.separator}$index"), root.toPath().relativize(source.toPath()).toString())
         }
-
-        val transcriptionRoot = File(jobsRoot.parentFile, "transcription").absoluteFile.normalize()
-        if (!java.nio.file.Files.isSymbolicLink(transcriptionRoot.toPath())) {
-            val jobTranscriptions = File(transcriptionRoot, jobId).absoluteFile.normalize()
-            require(jobTranscriptions.parentFile == transcriptionRoot && jobTranscriptions.name == jobId) {
-                "Transcription path escapes storage root"
+        val moved = mutableListOf<DeletionMove>()
+        try {
+            writeManifest(root, transactionRoot, jobId, moves)
+            moves.forEach { entry ->
+                entry.staged.parentFile.mkdirs()
+                movePath(entry.source, entry.staged)
+                moved += entry
             }
-            if (jobTranscriptions.exists()) {
-                require(!java.nio.file.Files.isSymbolicLink(jobTranscriptions.toPath())) {
-                    "Refusing to delete a symbolic link"
-                }
-                jobTranscriptions.walkTopDown()
-                    .filter { java.nio.file.Files.isSymbolicLink(it.toPath()) }
-                    .forEach { throw IllegalStateException("Refusing to delete a transcription directory containing symbolic links") }
-                if (!jobTranscriptions.deleteRecursively()) {
-                    throw IllegalStateException("Could not delete transcriptions for job $jobId")
-                }
-            }
-
-            val knownTranscriptionExtensions = setOf("txt", "json", "srt", "vtt", "tsv")
-            transcriptionRoot.listFiles()?.filter { file ->
-                file.isFile && (file.nameWithoutExtension == jobId ||
-                    file.nameWithoutExtension.startsWith("$jobId-") ||
-                    file.nameWithoutExtension.startsWith("${jobId}_")) &&
-                    file.extension.lowercase() in knownTranscriptionExtensions
-            }?.forEach { file ->
-                require(!java.nio.file.Files.isSymbolicLink(file.toPath())) { "Refusing to delete a symbolic link" }
-                if (!file.delete()) throw IllegalStateException("Could not delete transcription file ${file.name}")
-            }
-        }
-
-        val tempRoot = File(jobsRoot.parentFile, "temp").absoluteFile.normalize()
-        if (!java.nio.file.Files.isSymbolicLink(tempRoot.toPath())) {
-            val safeIds = assetIds.map { it.replace(Regex("[^A-Za-z0-9_-]"), "_") }
-            tempRoot.listFiles()?.filter { file ->
-                file.name.matches(Regex("audio-${Regex.escape(jobId)}.*\\.mp3")) ||
-                    safeIds.any { safeId -> file.name.matches(Regex("browser-playback-${Regex.escape(safeId)}-[0-9]+-[0-9]+\\.mp4")) }
-            }?.forEach { file ->
-                require(!java.nio.file.Files.isSymbolicLink(file.toPath())) { "Refusing to delete a symbolic link" }
-                if (!file.delete()) throw IllegalStateException("Could not delete playback cache file ${file.name}")
-            }
+            return StagedJobFileDeletion(transactionRoot, moves, fileLease)
+        } catch (exception: Exception) {
+            val rollbackFailure = restoreStagedMoves(moved)
+            if (rollbackFailure == null) transactionRoot.deleteRecursively()
+            fileLease.close()
+            if (rollbackFailure != null) exception.addSuppressed(rollbackFailure)
+            throw IOException("Could not stage all files for Job deletion", exception)
         }
     }
 
+    /** Repairs interrupted staging using the database row as the commit decision. */
+    fun recoverPendingJobDeletions(jobExists: (String) -> Boolean): List<String> {
+        val jobsRoot = File(baseDir).absoluteFile.normalize()
+        val root = jobsRoot.parentFile.absoluteFile.normalize()
+        val recoveryRoot = File(root, ".job-deletion-recovery")
+        if (!recoveryRoot.isDirectory || Files.isSymbolicLink(recoveryRoot.toPath())) return emptyList()
+        val recovered = mutableListOf<String>()
+        recoveryRoot.listFiles()?.filter { it.isDirectory && it.name.startsWith("pending-") }?.forEach { transactionRoot ->
+            try {
+                val properties = Properties().apply { transactionRoot.resolve("manifest.properties").inputStream().use(::load) }
+                val jobId = properties.getProperty("jobId") ?: throw IOException("Deletion manifest has no jobId")
+                val moves = readManifest(root, transactionRoot, properties)
+                if (jobExists(jobId)) restoreStagedMoves(moves)?.let { throw it }
+                if (!transactionRoot.deleteRecursively()) throw IOException("Could not remove recovered deletion workspace")
+                recovered += jobId
+            } catch (_: Exception) {
+                // Keep the manifest/payload for a later retry or manual recovery.
+            }
+        }
+        return recovered
+    }
+
+    private fun listJobFiles(root: File, jobsRoot: File, jobId: String, assetIds: List<String>): List<File> {
+        val paths = linkedSetOf<File>()
+        fun add(path: File) {
+            val normalized = path.absoluteFile.normalize()
+            require(normalized.toPath().startsWith(root.toPath())) { "Deletion target escapes storage root" }
+            var ancestor: File? = normalized
+            while (ancestor != null && ancestor.toPath().startsWith(root.toPath())) {
+                require(!Files.isSymbolicLink(ancestor.toPath())) { "Refusing to delete through a symbolic link" }
+                if (ancestor == root) break
+                ancestor = ancestor.parentFile
+            }
+            if (normalized.exists()) {
+                if (normalized.isDirectory) {
+                    normalized.walkTopDown().filter { Files.isSymbolicLink(it.toPath()) }
+                        .forEach { throw IllegalStateException("Refusing to delete through a symbolic link") }
+                } else require(!Files.isSymbolicLink(normalized.toPath())) { "Refusing to delete a symbolic link" }
+                paths += normalized
+            }
+        }
+        add(File(jobsRoot, jobId))
+        File(root, "video").listFiles()?.filter { it.isFile && it.name.startsWith("$jobId.") }?.forEach(::add)
+        File(root, "audio").listFiles()?.filter { it.isFile && (it.name.startsWith("$jobId.") || it.name.startsWith("${jobId}_")) }?.forEach(::add)
+        val transcriptionRoot = File(root, "transcription")
+        add(File(transcriptionRoot, jobId))
+        val extensions = setOf("txt", "json", "srt", "vtt", "tsv")
+        transcriptionRoot.listFiles()?.filter {
+            it.isFile && (it.nameWithoutExtension == jobId || it.nameWithoutExtension.startsWith("$jobId-") ||
+                it.nameWithoutExtension.startsWith("${jobId}_")) && it.extension.lowercase() in extensions
+        }?.forEach(::add)
+        val safeIds = assetIds.map { it.replace(Regex("[^A-Za-z0-9_-]"), "_") }
+        File(root, "temp").listFiles()?.filter { file ->
+            file.name.matches(Regex("audio-${Regex.escape(jobId)}.*\\.mp3")) ||
+                safeIds.any { safeId -> file.name.matches(Regex("browser-playback-${Regex.escape(safeId)}-[0-9]+-[0-9]+\\.mp4")) }
+        }?.forEach(::add)
+        return paths.toList()
+    }
+
+    private fun writeManifest(root: File, transactionRoot: File, jobId: String, moves: List<DeletionMove>) {
+        val properties = Properties().apply {
+            setProperty("jobId", jobId)
+            setProperty("moveCount", moves.size.toString())
+            moves.forEachIndexed { index, entry ->
+                setProperty("source.$index", entry.sourceRelative)
+                setProperty("staged.$index", root.toPath().relativize(entry.staged.toPath()).toString())
+            }
+        }
+        transactionRoot.resolve("manifest.properties").outputStream().use { properties.store(it, "Recoverable job file deletion") }
+    }
+
+    private fun readManifest(root: File, transactionRoot: File, properties: Properties): List<DeletionMove> {
+        val count = properties.getProperty("moveCount")?.toIntOrNull() ?: throw IOException("Invalid deletion manifest")
+        return (0 until count).map { index ->
+            val relativeSource = properties.getProperty("source.$index") ?: throw IOException("Missing source path")
+            val relativeStaged = properties.getProperty("staged.$index") ?: throw IOException("Missing staged path")
+            val source = root.toPath().resolve(relativeSource).normalize()
+            val staged = root.toPath().resolve(relativeStaged).normalize()
+            if (!source.startsWith(root.toPath()) || !staged.startsWith(transactionRoot.toPath()) ||
+                hasSymlinkAncestor(source, root.toPath()) || hasSymlinkAncestor(staged, transactionRoot.toPath())) {
+                throw IOException("Deletion manifest path escapes its recovery root")
+            }
+            DeletionMove(source.toFile(), staged.toFile(), relativeSource)
+        }
+    }
+
+    private fun hasSymlinkAncestor(path: java.nio.file.Path, root: java.nio.file.Path): Boolean {
+        var current: java.nio.file.Path? = path
+        while (current != null && current.startsWith(root)) {
+            if (Files.isSymbolicLink(current)) return true
+            if (current == root) return false
+            current = current.parent
+        }
+        return true
+    }
     fun localThumbnailFile(jobId: String): File =
         resolveFile(jobId, "thumbnail.jpg")
+}
+
+internal data class DeletionMove(val source: File, val staged: File, val sourceRelative: String)
+
+class FileInUseException(message: String) : IllegalStateException(message)
+
+class StagedJobFileDeletion internal constructor(
+    private val transactionRoot: File,
+    private val moves: List<DeletionMove>,
+    private val fileLease: java.io.Closeable
+) {
+    private var finished = false
+
+    @Synchronized
+    fun rollback() {
+        if (finished) return
+        val failure = restoreStagedMoves(moves)
+        val workspaceRemoved = failure == null && transactionRoot.deleteRecursively()
+        fileLease.close()
+        if (failure != null) throw failure
+        if (!workspaceRemoved) throw IOException("Could not remove restored deletion workspace")
+        finished = true
+    }
+
+    /** False leaves a manifest that startup can purge after confirming the database delete. */
+    @Synchronized
+    fun commit(): Boolean {
+        if (finished) return !transactionRoot.exists()
+        val removed = transactionRoot.deleteRecursively() || !transactionRoot.exists()
+        finished = true
+        fileLease.close()
+        return removed
+    }
+}
+
+private fun movePath(source: File, destination: File) {
+    try {
+        Files.move(source.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
+    } catch (_: AtomicMoveNotSupportedException) {
+        Files.move(source.toPath(), destination.toPath())
+    }
+}
+
+private fun restoreStagedMoves(moves: List<DeletionMove>): IOException? {
+    var failure: IOException? = null
+    moves.asReversed().forEach { entry ->
+        if (!entry.staged.exists()) return@forEach
+        try {
+            if (entry.source.exists()) throw IOException("Refusing to overwrite during deletion recovery: ${entry.source}")
+            entry.source.parentFile.mkdirs()
+            movePath(entry.staged, entry.source)
+        } catch (exception: Exception) {
+            val wrapped = IOException("Could not restore ${entry.source}", exception)
+            if (failure == null) failure = wrapped else failure!!.addSuppressed(wrapped)
+        }
+    }
+    return failure
 }

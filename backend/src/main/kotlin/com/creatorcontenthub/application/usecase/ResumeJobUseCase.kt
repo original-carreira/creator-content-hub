@@ -1,17 +1,13 @@
 package com.creatorcontenthub.application.usecase
 
 import com.creatorcontenthub.application.dto.ResumeJobResponse
-import com.creatorcontenthub.application.pipeline.JobProcessor
+import com.creatorcontenthub.application.port.JobQueueRepository
 import com.creatorcontenthub.application.port.JobRepository
 import com.creatorcontenthub.domain.model.JobStage
-import com.creatorcontenthub.domain.model.JobStatus
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.launch
 
 class ResumeJobUseCase(
     private val repository: JobRepository,
-    private val jobProcessor: JobProcessor,
-    private val scope: CoroutineScope
+    private val queueRepository: JobQueueRepository
 ) {
 
     suspend fun execute(jobId: String): ResumeJobResponse {
@@ -43,14 +39,30 @@ class ResumeJobUseCase(
             )
         }
 
-        scope.launch {
-            jobProcessor.process(
+        val enqueued = queueRepository.enqueueForResume(jobId, System.currentTimeMillis())
+        val current = repository.findById(jobId)
+            ?: throw IllegalArgumentException("Job not found")
+
+        if (current.stage == JobStage.COMPLETED) {
+            return ResumeJobResponse(
                 jobId = jobId,
-                initialState = job
+                status = current.status.name,
+                stage = current.stage.name,
+                resumed = false,
+                message = "already completed"
+            )
+        }
+        if (current.stage == JobStage.UNKNOWN) {
+            return ResumeJobResponse(
+                jobId = jobId,
+                status = current.status.name,
+                stage = current.stage.name,
+                resumed = false,
+                message = "unknown job stage"
             )
         }
 
-        val message = when (job.stage) {
+        val message = when (current.stage) {
 
             JobStage.CREATED ->
                 "resumed successfully"
@@ -73,10 +85,10 @@ class ResumeJobUseCase(
 
         return ResumeJobResponse(
             jobId = jobId,
-            status = JobStatus.PROCESSING.name,
-            stage = job.stage.name,
-            resumed = true,
-            message = message
+            status = current.status.name,
+            stage = current.stage.name,
+            resumed = enqueued,
+            message = if (enqueued) message else "resume already queued or processing"
         )
     }
 }

@@ -12,6 +12,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.CancellationException
+import java.io.IOException
 
 
 fun Route.jobEventsRoutes(
@@ -60,7 +62,10 @@ fun Route.jobEventsRoutes(
 
                     true
 
-                } catch (ex: Throwable) {
+                } catch (ex: CancellationException) {
+                    throw ex
+                } catch (ex: Exception) {
+                    if (!isExpectedDisconnect(ex)) throw ex
 
                     application.log.warn(
                         "event=sse_write_failed jobId={} message={}",
@@ -106,7 +111,7 @@ fun Route.jobEventsRoutes(
 
                             streamClosed = true
 
-                            throw kotlinx.coroutines.CancellationException(
+                            throw SseStreamClosedException(
                                 "SSE keepalive failed"
                             )
                         }
@@ -141,7 +146,7 @@ fun Route.jobEventsRoutes(
 
                         streamClosed = true
 
-                        throw kotlinx.coroutines.CancellationException(
+                        throw SseStreamClosedException(
                             "SSE stream write failed"
                         )
                     }
@@ -169,13 +174,18 @@ fun Route.jobEventsRoutes(
 
                         streamClosed = true
 
-                        throw kotlinx.coroutines.CancellationException(
+                        throw SseStreamClosedException(
                             "Terminal SSE event"
                         )
                     }
                 }
 
-            } catch (ex: Throwable) {
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (ex: SseStreamClosedException) {
+                application.log.debug("event=sse_stream_closed jobId={} reason={}", jobId, ex.message)
+            } catch (ex: Exception) {
+                if (!isExpectedDisconnect(ex)) throw ex
 
                 application.log.warn(
                     "event=sse_client_disconnected jobId={} message={}",
@@ -192,4 +202,15 @@ fun Route.jobEventsRoutes(
             }
         }
     }
+}
+
+private class SseStreamClosedException(message: String) : RuntimeException(message)
+
+private fun isExpectedDisconnect(exception: Exception): Boolean {
+    var current: Throwable? = exception
+    while (current != null) {
+        if (current is IOException || current.javaClass.simpleName == "WriteTimeoutException") return true
+        current = current.cause
+    }
+    return false
 }

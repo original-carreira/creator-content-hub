@@ -4,7 +4,11 @@ import com.creatorcontenthub.domain.model.JobQueueItem
 
 interface JobQueueRepository {
 
+    fun tryAcquireGlobalExecutionLock(): AutoCloseable?
+
     fun enqueue(item: JobQueueItem)
+
+    fun enqueueForResume(jobId: String, createdAt: Long): Boolean
 
     fun claimNextPending(
         workerId: String,

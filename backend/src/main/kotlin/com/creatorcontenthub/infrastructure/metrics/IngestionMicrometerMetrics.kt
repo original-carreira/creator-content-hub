@@ -21,6 +21,10 @@ class IngestionMicrometerMetrics {
         .description("Total de jobs cancelados")
         .register(registry)
 
+    private val localIngestionTimer = Timer.builder("ingestion_local_request_duration")
+        .publishPercentileHistogram()
+        .register(registry)
+
     // ⏱ Timers
     private val downloadTimer = Timer.builder("ingestion_download_duration")
         .publishPercentileHistogram()
@@ -46,6 +50,16 @@ class IngestionMicrometerMetrics {
     fun incrementSucceeded() = jobsSucceeded.increment()
 
     fun incrementCanceled() = jobsCanceled.increment()
+
+    fun recordLocalIngestion(result: String, durationMs: Long) {
+        require(result == "queued" || result == "failed")
+        require(durationMs >= 0)
+        Counter.builder("ingestion_local_requests_total")
+            .tag("result", result)
+            .register(registry)
+            .increment()
+        localIngestionTimer.record(durationMs, TimeUnit.MILLISECONDS)
+    }
 
     // Ajustado para aceitar ErrorType do domínio e evitar erro no UseCase
     fun incrementFailed(errorType: ErrorType) {

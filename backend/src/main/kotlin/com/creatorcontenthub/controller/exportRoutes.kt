@@ -19,6 +19,9 @@ import java.io.FileOutputStream
 import io.ktor.server.response.respondFile
 import org.apache.poi.xwpf.usermodel.XWPFDocument
 import org.apache.poi.xwpf.usermodel.ParagraphAlignment
+import com.creatorcontenthub.infrastructure.storage.ActiveFileLeases
+import kotlinx.coroutines.CancellationException
+import java.io.IOException
 
 private fun formatTimestamp(
     seconds: Double
@@ -380,7 +383,25 @@ $text
                 .toString()
         )
 
-        call.respondFile(tempFile)
+        val lease = ActiveFileLeases.acquire(tempFile)
+        if (lease == null) {
+            call.respondError(HttpStatusCode.Conflict, "Export is being cleaned up; retry the request")
+            return@get
+        }
+        lease.use {
+            try {
+                call.respondFile(tempFile)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                var cause: Throwable? = exception
+                while (cause != null && cause !is IOException && cause.javaClass.simpleName != "WriteTimeoutException") {
+                    cause = cause.cause
+                }
+                if (cause == null) throw exception
+                call.application.log.debug("event=export_stream_disconnected path={}", tempFile.name)
+            }
+        }
 
         logger.info("event=file_export_requested jobId={} type=docx", jobId)
     }

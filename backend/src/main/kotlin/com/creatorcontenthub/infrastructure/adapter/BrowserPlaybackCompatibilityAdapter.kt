@@ -21,6 +21,7 @@ import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
 import org.slf4j.LoggerFactory
+import com.creatorcontenthub.infrastructure.storage.ActiveFileLeases
 
 /** Creates a browser-compatible playback copy only for known local AVI/MPEG inputs. */
 class BrowserPlaybackCompatibilityAdapter(
@@ -82,6 +83,8 @@ class BrowserPlaybackCompatibilityAdapter(
             } catch (exception: IOException) {
                 throw BrowserPlaybackPreparationException("Could not create a playback variant", exception)
             }
+            val stagingLease = ActiveFileLeases.acquire(stagingFile)
+                ?: throw BrowserPlaybackPreparationException("Could not protect the playback variant while it is being created")
 
             try {
                 runProcess(
@@ -131,6 +134,8 @@ class BrowserPlaybackCompatibilityAdapter(
             } catch (exception: Exception) {
                 stagingFile.delete()
                 throw exception
+            } finally {
+                stagingLease.close()
             }
         }
     }

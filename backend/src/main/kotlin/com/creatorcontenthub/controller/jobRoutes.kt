@@ -22,6 +22,7 @@ import com.creatorcontenthub.application.port.JobRepository
 import com.creatorcontenthub.domain.model.AssetType
 import com.creatorcontenthub.domain.model.JobSource
 import com.creatorcontenthub.infrastructure.files.FilenameSanitizer
+import com.creatorcontenthub.infrastructure.storage.ActiveFileLeases
 import com.creatorcontenthub.infrastructure.http.respondError
 import com.creatorcontenthub.infrastructure.http.respondSuccess
 import io.ktor.http.HttpHeaders
@@ -40,6 +41,8 @@ import io.ktor.utils.io.writeFully
 import java.io.InputStream
 import java.math.BigDecimal
 import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import org.slf4j.LoggerFactory
 
 fun Route.jobRoutes(
@@ -115,7 +118,7 @@ fun Route.jobRoutes(
             return@get
         }
 
-        call.respondFile(thumbnail)
+        call.respondLeasedFile(thumbnail)
     }
 
     get("/jobs/{jobId}/assets") {
@@ -184,7 +187,7 @@ fun Route.jobRoutes(
             "attachment; filename=\"transcription.txt\""
         )
 
-        call.respondFile(file)
+        call.respondLeasedFile(file)
 
         logger.info("event=file_download_requested jobId={} type=transcription", jobId)
     }
@@ -224,7 +227,7 @@ fun Route.jobRoutes(
             "attachment; filename=\"summary.txt\""
         )
 
-        call.respondFile(file)
+        call.respondLeasedFile(file)
 
         logger.info("event=file_download_requested jobId={} type=summary", jobId)
     }
@@ -366,7 +369,7 @@ fun Route.jobRoutes(
             "attachment; filename=\"$downloadFilename\""
         )
 
-        call.respondFile(file)
+        call.respondLeasedFile(file)
 
         logger.info(
             "event=asset_download_requested jobId={} assetId={}",
@@ -573,32 +576,40 @@ fun Route.jobRoutes(
             return@get
         }
 
-        val playbackFile = if (
+        if (
             asset.assetType == AssetType.VIDEO &&
             repository.findById(jobId)?.source == JobSource.LOCAL
         ) {
-            try {
-                browserPlaybackCompatibilityAdapter.resolvePlaybackFile(file, assetId)
-            } catch (exception: kotlinx.coroutines.CancellationException) {
-                throw exception
-            } catch (exception: BrowserPlaybackPreparationException) {
-                logger.error(
-                    "event=browser_playback_variant_failed jobId={} assetId={} message={}",
-                    jobId,
-                    assetId,
-                    exception.message
-                )
-                call.respondError(
-                    HttpStatusCode.InternalServerError,
-                    "Could not prepare this media for browser playback"
-                )
+            val sourceLease = ActiveFileLeases.acquire(file)
+            if (sourceLease == null) {
+                call.respondError(HttpStatusCode.Conflict, "Media is being removed; retry the request")
                 return@get
             }
+            try {
+                val playbackFile = try {
+                    browserPlaybackCompatibilityAdapter.resolvePlaybackFile(file, assetId)
+                } catch (exception: CancellationException) {
+                    throw exception
+                } catch (exception: BrowserPlaybackPreparationException) {
+                    logger.error(
+                        "event=browser_playback_variant_failed jobId={} assetId={} message={}",
+                        jobId,
+                        assetId,
+                        exception.message
+                    )
+                    call.respondError(
+                        HttpStatusCode.InternalServerError,
+                        "Could not prepare this media for browser playback"
+                    )
+                    return@get
+                }
+                call.respondLeasedFile(playbackFile)
+            } finally {
+                sourceLease.close()
+            }
         } else {
-            file
+            call.respondLeasedFile(file)
         }
-
-        call.respondFile(playbackFile)
 
         logger.info(
             "event=media_stream_requested jobId={} assetId={} assetType={}",
@@ -654,6 +665,36 @@ fun Route.jobRoutes(
         logger.info("event=preview_requested jobId={}", jobId)
     }
 
+}
+
+private suspend fun ApplicationCall.respondLeasedFile(file: File) {
+    val lease = ActiveFileLeases.acquire(file)
+    if (lease == null) {
+        respondError(HttpStatusCode.Conflict, "Media is being removed; retry the request")
+        return
+    }
+    lease.use {
+        try {
+            respondFile(file)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exception: Exception) {
+            if (isClientDisconnect(exception)) {
+                application.log.debug("event=file_stream_disconnected path={}", file.name)
+                return
+            }
+            throw exception
+        }
+    }
+}
+
+private fun isClientDisconnect(exception: Exception): Boolean {
+    var current: Throwable? = exception
+    while (current != null) {
+        if (current is IOException || current.javaClass.simpleName == "WriteTimeoutException") return true
+        current = current.cause
+    }
+    return false
 }
 
 private fun buildSelectionExportFilename(

@@ -16,6 +16,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import org.slf4j.LoggerFactory
 import java.util.UUID
+import com.creatorcontenthub.infrastructure.metrics.IngestionMetrics
+import com.creatorcontenthub.infrastructure.metrics.IngestionMicrometerMetrics
+import com.creatorcontenthub.domain.model.ErrorType
 
 class QueueWorker(
     private val queueRepository: JobQueueRepository,
@@ -24,7 +27,9 @@ class QueueWorker(
     private val jobProcessor: JobProcessor,
     private val retryPolicy: RetryPolicy,
     private val retryDecisionResolver: RetryDecisionResolver,
-    private val runtimeEventBus: RuntimeEventBus
+    private val runtimeEventBus: RuntimeEventBus,
+    private val ingestionMetrics: IngestionMetrics = IngestionMetrics(),
+    private val micrometerMetrics: IngestionMicrometerMetrics = IngestionMicrometerMetrics()
 ) {
 
     private val logger = LoggerFactory.getLogger(javaClass)
@@ -40,10 +45,17 @@ class QueueWorker(
 
         while (true) {
 
+            var executionLock: AutoCloseable? = null
             var queueId: Long? = null
             var item: com.creatorcontenthub.domain.model.JobQueueItem? = null
 
             try {
+
+                executionLock = queueRepository.tryAcquireGlobalExecutionLock()
+                if (executionLock == null) {
+                    delay(2000)
+                    continue
+                }
 
                 val startedAt = System.currentTimeMillis()
 
@@ -85,6 +97,7 @@ class QueueWorker(
                     ?: throw IllegalStateException(
                         "Job not found: ${item.jobId}"
                     )
+                val processingStartedAt = System.currentTimeMillis()
 
                 val result = coroutineScope {
 
@@ -148,6 +161,10 @@ class QueueWorker(
                     queueId = queueId,
                     completedAt = completedAt
                 )
+                ingestionMetrics.incrementSucceeded()
+                ingestionMetrics.addProcessingTime(System.currentTimeMillis() - processingStartedAt)
+                micrometerMetrics.incrementSucceeded()
+                micrometerMetrics.recordTotal(System.currentTimeMillis() - processingStartedAt)
 
                 logger.info(
                     "event=worker_completed_job workerId={} queueId={} jobId={} stage={}",
@@ -159,6 +176,8 @@ class QueueWorker(
 
 
             } catch (ex: JobCanceledException) {
+                ingestionMetrics.incrementCanceled()
+                micrometerMetrics.incrementCanceled()
 
                 logger.info(
                     "event=worker_job_canceled workerId={} queueId={} jobId={}",
@@ -237,6 +256,9 @@ class QueueWorker(
                                 completedAt = System.currentTimeMillis(),
                                 errorMessage = ex.message
                             )
+                            ingestionMetrics.incrementFailed(ErrorType.PROCESS_ERROR)
+                            micrometerMetrics.incrementFailed(ErrorType.PROCESS_ERROR)
+                            micrometerMetrics.recordTotal((System.currentTimeMillis() - (currentItem.startedAt ?: currentItem.createdAt)).coerceAtLeast(0))
 
                             logger.error(
                                 "event=terminal_failure workerId={} queueId={} jobId={} attempts={}",
@@ -275,6 +297,8 @@ class QueueWorker(
                                 completedAt = System.currentTimeMillis(),
                                 errorMessage = ex.message
                             )
+                            ingestionMetrics.incrementFailed(ErrorType.PROCESS_ERROR)
+                            micrometerMetrics.incrementFailed(ErrorType.PROCESS_ERROR)
 
                             logger.error(
                                 "event=job_sent_to_dlq workerId={} queueId={} jobId={} attempts={}",
@@ -294,9 +318,11 @@ class QueueWorker(
                         }
                     }
                 }
+            } finally {
+                executionLock?.close()
+            }
 
-                delay(2000)
+            delay(2000)
             }
         }
     }
-}

@@ -1,6 +1,8 @@
 package com.creatorcontenthub.infrastructure.adapter
 
 import com.creatorcontenthub.application.port.JobRepository
+import com.creatorcontenthub.application.port.JobDeletionCoordinator
+import com.creatorcontenthub.domain.exception.JobCurrentlyProcessingException
 import com.creatorcontenthub.domain.model.ErrorType
 import com.creatorcontenthub.domain.model.JobStage
 import com.creatorcontenthub.domain.model.JobState
@@ -16,7 +18,7 @@ import kotlinx.serialization.decodeFromString
 
 class PostgresJobRepository(
     private val dataSource: DataSource
-) : JobRepository {
+) : JobRepository, JobDeletionCoordinator {
     private val logger = LoggerFactory.getLogger(PostgresJobRepository::class.java)
 
     private val json = Json
@@ -163,11 +165,41 @@ class PostgresJobRepository(
     }
 
     override fun delete(jobId: String) {
+        deleteIfIdle(jobId) {}
+    }
+
+    override fun deleteIfIdle(jobId: String, stageFiles: () -> Unit) {
         dataSource.connection.use { conn ->
             val previousAutoCommit = conn.autoCommit
             conn.autoCommit = false
             try {
+                conn.prepareStatement("SELECT job_id FROM jobs WHERE job_id = ? FOR UPDATE").use { stmt ->
+                    stmt.setString(1, jobId)
+                    stmt.executeQuery().use { it.next() }
+                }
+                val hasProcessingQueueItem = conn.prepareStatement(
+                    "SELECT status FROM job_queue WHERE job_id = ? ORDER BY id FOR UPDATE"
+                ).use { stmt ->
+                    stmt.setString(1, jobId)
+                    stmt.executeQuery().use { rs ->
+                        var processing = false
+                        while (rs.next()) if (rs.getString("status") == "PROCESSING") processing = true
+                        processing
+                    }
+                }
+                if (hasProcessingQueueItem) throw JobCurrentlyProcessingException(jobId)
+
+                // The queue rows remain locked while local files are staged and records are deleted.
+                stageFiles()
                 conn.prepareStatement("DELETE FROM assets WHERE job_id = ?").use { stmt ->
+                    stmt.setString(1, jobId)
+                    stmt.executeUpdate()
+                }
+                conn.prepareStatement("DELETE FROM dead_letter_queue WHERE job_id = ?").use { stmt ->
+                    stmt.setString(1, jobId)
+                    stmt.executeUpdate()
+                }
+                conn.prepareStatement("DELETE FROM job_queue WHERE job_id = ?").use { stmt ->
                     stmt.setString(1, jobId)
                     stmt.executeUpdate()
                 }

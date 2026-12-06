@@ -12,6 +12,7 @@ import java.io.File
 import java.io.IOException
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
+import com.creatorcontenthub.infrastructure.storage.ActiveFileLeases
 
 class FFmpegAudioClipExportAdapter(
     private val tempDirectory: File,
@@ -24,7 +25,7 @@ class FFmpegAudioClipExportAdapter(
         sourceAudio: File,
         startTime: Double,
         endTime: Double
-    ): File = withContext(Dispatchers.IO) {
+    ): File = ActiveFileLeases.withLease(sourceAudio) { withContext(Dispatchers.IO) {
         if (!sourceAudio.isFile || !sourceAudio.canRead()) {
             throw AudioClipExportProcessingException("Audio source is not readable")
         }
@@ -55,6 +56,8 @@ class FFmpegAudioClipExportAdapter(
             throw AudioClipExportProcessingException("Could not create the temporary MP3", exception)
         }
         output.deleteOnExit()
+        val outputLease = ActiveFileLeases.acquire(output)
+            ?: throw AudioClipExportProcessingException("Could not protect the temporary MP3")
 
         try {
             runProcess(
@@ -77,8 +80,10 @@ class FFmpegAudioClipExportAdapter(
         } catch (exception: Exception) {
             output.delete()
             throw exception
+        } finally {
+            outputLease.close()
         }
-    }
+    } }
 
     private suspend fun runProcess(command: List<String>, processName: String): String {
         val process = try {
