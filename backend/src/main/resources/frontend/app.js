@@ -1,6 +1,8 @@
 const runtimeStateApi =
     window.RuntimeState;
 
+const frontendSecurity = window.FrontendSecurity;
+
 const jobsApi =
     window.JobsApi;
 
@@ -1211,7 +1213,7 @@ function renderResults(items) {
         };
 
         div.ondblclick = () => {
-            window.open(`/job.html?jobId=${item.jobId}`, "_blank");
+            window.open(`/job.html?jobId=${encodeURIComponent(item.jobId)}`, "_blank", "noopener,noreferrer");
         };
 
         div.innerHTML = `
@@ -1220,7 +1222,7 @@ function renderResults(items) {
                 <!-- THUMBNAIL -->
                 <div style="flex-shrink:0;">
                     <img 
-                        src="${item.thumbnailUrl || ''}" 
+                        src="${frontendSecurity.escapeHtml(frontendSecurity.safeHttpUrl(item.thumbnailUrl, window.location.href))}"
                         alt="thumb"
                         style="width:120px; height:90px; object-fit:cover; border-radius:6px; background:#eee;"
                         onerror="this.style.display='none'"
@@ -1233,15 +1235,15 @@ function renderResults(items) {
                     <div class="result-header">
                         <input type="checkbox"
                                 class="select-item"
-                                data-id="${item.jobId}" />
+                                data-id="${frontendSecurity.escapeHtml(item.jobId)}" />
                     </div>
 
                     <div class="result-title">
-                        ${item.title ? item.title : "(sem título)"}
+                        ${frontendSecurity.escapeHtml(item.title || "(sem título)")}
                     </div>
 
                     <div class="result-snippet">
-                        ${item.snippet ? item.snippet : "(sem snippet)"}
+                        ${frontendSecurity.escapeHighlightedSnippet(item.snippet || "(sem snippet)")}
                     </div>
 
                     <div class="result-meta">
@@ -1354,19 +1356,19 @@ function mountLegacyRuntimeDetailsShell(
 
     detailsEl.innerHTML = `
         <div class="detail-block">
-            <strong>Status:</strong> ${job.status}
+            <strong>Status:</strong> <span data-job-status></span>
         </div>
 
         <div class="detail-block">
-            <strong>Criado em:</strong> ${createdAt}
+            <strong>Criado em:</strong> <span data-created-at></span>
         </div>
 
         <div class="detail-block">
-            <strong>Tempo de processamento:</strong> ${processingTime}
+            <strong>Tempo de processamento:</strong> <span data-processing-time></span>
         </div>
 
         <div class="detail-block">
-            <strong>Título:</strong> ${job.title || "(sem título)"}
+            <strong>Título:</strong> <span data-job-title></span>
         </div>
 
         <div class="detail-block">
@@ -1446,6 +1448,11 @@ function mountLegacyRuntimeDetailsShell(
             ></div>
         </div>
     `;
+
+    detailsEl.querySelector("[data-job-status]").textContent = job.status || "Indisponível";
+    detailsEl.querySelector("[data-created-at]").textContent = createdAt;
+    detailsEl.querySelector("[data-processing-time]").textContent = processingTime;
+    detailsEl.querySelector("[data-job-title]").textContent = job.title || "(sem título)";
 }
 
 function renderLegacyDetailsShellBridge(job) {

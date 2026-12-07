@@ -90,11 +90,11 @@ function appendRuntimeEvent(eventName,payload) {
 
     item.innerHTML = `
         <div style="font-weight:bold;">
-            ${eventName}
+            <span data-runtime-event></span>
         </div>
 
         <div style="margin-top:4px;">
-            ${payload.message || "-"}
+            <span data-runtime-message></span>
         </div>
 
         <div style="
@@ -102,9 +102,13 @@ function appendRuntimeEvent(eventName,payload) {
             color:#666;
             font-size:11px;
         ">
-            ${time}
+            <span data-runtime-time></span>
         </div>
     `;
+
+    item.querySelector("[data-runtime-event]").textContent = eventName || "-";
+    item.querySelector("[data-runtime-message]").textContent = payload.message || "-";
+    item.querySelector("[data-runtime-time]").textContent = time;
 
     timeline.prepend(item);
 

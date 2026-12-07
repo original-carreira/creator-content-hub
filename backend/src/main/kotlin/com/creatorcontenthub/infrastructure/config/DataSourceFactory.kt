@@ -13,18 +13,29 @@ object DataSourceFactory {
             ?.takeIf { it.isNotBlank() }
             ?: config.property("database.url").getString()
 
-        val username = System.getenv("DB_USER")
-            ?.takeIf { it.isNotBlank() }
-            ?: config.property("database.user").getString()
-
-        val password = System.getenv("DB_PASSWORD")
-            ?.takeIf { it.isNotBlank() }
-            ?: config.property("database.password").getString()
+        val configuredUsername = config.propertyOrNull("database.user")?.getString()
+        val configuredPassword = config.propertyOrNull("database.password")?.getString()
+        val hasExternalCredentials = listOf(
+            System.getenv("DB_USER"), configuredUsername,
+            System.getenv("DB_PASSWORD"), configuredPassword
+        ).any { it.isNullOrBlank() }
+        val protectedCredentials = if (hasExternalCredentials) {
+            WindowsDpapiDatabaseCredentials.readIfAvailable()
+        } else {
+            null
+        }
+        val credentials = DatabaseCredentialsResolver.resolve(
+            environmentUsername = System.getenv("DB_USER"),
+            configuredUsername = configuredUsername,
+            environmentPassword = System.getenv("DB_PASSWORD"),
+            configuredPassword = configuredPassword,
+            protectedCredentials = protectedCredentials
+        )
 
         val hikariConfig = HikariConfig().apply {
             this.jdbcUrl = jdbcUrl
-            this.username = username
-            this.password = password
+            this.username = credentials.username
+            this.password = credentials.password
 
             poolName = "creator-content-hub-pool"
 

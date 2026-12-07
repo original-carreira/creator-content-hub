@@ -12,6 +12,11 @@ function renderVideoWorkspace(
         return "";
     }
 
+    const encodedJobId = encodeURIComponent(
+        new URLSearchParams(window.location.search).get("jobId") || ""
+    ).replaceAll("'", "%27");
+    const encodedAssetId = encodeURIComponent(videoAsset.assetId || "").replaceAll("'", "%27");
+
     return `
         <div class="detail-block">
 
@@ -53,11 +58,7 @@ function renderVideoWorkspace(
                     "
                 >
                     <source
-                        src="/jobs/${
-        new URLSearchParams(
-            window.location.search
-        ).get("jobId")
-    }/assets/${videoAsset.assetId}/stream"
+                        src="/jobs/${encodedJobId}/assets/${encodedAssetId}/stream"
                     />
 
                     Seu navegador não suporta vídeo HTML5.
@@ -367,9 +368,9 @@ function renderVideoWorkspace(
                         onclick="
                             window.location.href=
                             '/jobs/' +
-                            new URLSearchParams(window.location.search).get('jobId') +
+                            '${encodedJobId}' +
                             '/assets/' +
-                            '${videoAsset.assetId}' +
+                            '${encodedAssetId}' +
                             '/download'
                         "
                     >

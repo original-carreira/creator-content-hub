@@ -7,12 +7,14 @@ services:
     container_name: creator-hub-backend
 
     ports:
-      - "8080:8080"
+      # Default loopback only. Set LOCAL_BIND_ADDRESS explicitly for network exposure; the API has no authentication.
+      - "${LOCAL_BIND_ADDRESS:-127.0.0.1}:8080:8080"
 
     environment:
       DB_URL: jdbc:postgresql://postgres-db:5432/creator_db
-      DB_USER: user
-      DB_PASSWORD: password
+      DB_USER: ${DB_USER:?Defina DB_USER no ambiente do Compose}
+      DB_PASSWORD: ${DB_PASSWORD:?Defina DB_PASSWORD no ambiente do Compose}
+      KTOR_HOST: 0.0.0.0
 
     depends_on:
       - postgres-db
@@ -22,12 +24,12 @@ services:
     container_name: creator-hub-db
 
     environment:
-      POSTGRES_USER: user
-      POSTGRES_PASSWORD: password
+      POSTGRES_USER: ${DB_USER:?Defina DB_USER no ambiente do Compose}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Defina DB_PASSWORD no ambiente do Compose}
       POSTGRES_DB: creator_db
 
     ports:
-      - "5432:5432"
+      - "${LOCAL_BIND_ADDRESS:-127.0.0.1}:5432:5432"
 
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -38,7 +40,7 @@ services:
     restart: always
 
     ports:
-      - "8085:8080"
+      - "${LOCAL_BIND_ADDRESS:-127.0.0.1}:8085:8080"
 
 volumes:
   postgres_data:

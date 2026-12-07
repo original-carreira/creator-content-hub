@@ -293,8 +293,6 @@ include "application.conf"
 
 database {
 url = "jdbc:postgresql://localhost:5432/postgres"
-user = "user"
-password = "password"
 }
 
 ktor.deployment.port = 8081
@@ -303,8 +301,6 @@ include "application.conf"
 
 database {
 url = "jdbc:postgresql://postgres-db:5432/postgres"
-user = "user"
-password = "password"
 }
 
 ktor.deployment.port = 8080
@@ -335,6 +331,16 @@ Profiles apenas sobrescrevem configurações (override)
 Não utilizar lógica condicional de ambiente no código
 Variáveis sensíveis devem ser fornecidas via ENV (produção)
 Não acessar System.getenv diretamente para configuração (usar Ktor config)
+
+## Execução local no IntelliJ e pelo Gradle
+
+As credenciais locais não devem ser colocadas em `application.conf`, no run configuration ou em arquivos versionados. Prepare uma vez o cofre do usuário Windows pelo PowerShell:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:APPDATA\CreatorContentHub\configure-db-credentials.ps1"
+```
+
+O script lê as credenciais já configuradas no container `creator-hub-db` e as grava protegidas pelo DPAPI do usuário atual em `%APPDATA%\CreatorContentHub\db-credentials.json`, com ACL restrita. A configuração local `ApplicationKt` do IntelliJ e `gradlew run` consultam esse cofre automaticamente. `DB_USER`/`DB_PASSWORD` explícitos continuam tendo precedência. Se o endereço local do PostgreSQL mudar, configure `DB_URL` fora do repositório.
 
 ### Anti-patterns proibidos
 Hardcode de URL de banco no código
