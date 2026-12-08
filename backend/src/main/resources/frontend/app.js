@@ -93,7 +93,9 @@ let pollingActive = true;
 let ingestInterval = null;
 let debounceTimer = null;
 let lastQuery = "";
+let resultsRequestId = 0;
 let currentMode = "idle"; // "search" | "jobs"
+const cancelingJobIds = new Set();
 
 // ========================================
 // SSE RUNTIME MANAGER
@@ -154,81 +156,39 @@ function cleanupRuntimeConnection(jobId) {
     runtimeReconnectStates.delete(jobId);
 }
 
-function switchActiveRuntimeStream(jobId, handlers = {}) {
-
-    const existingStream =
-        runtimeStreamsByJob.get(jobId);
-
-    console.log(
-        "[RUNTIME STREAM CONNECT REQUEST]",
-        {
-            jobId,
-
-            activeJobId,
-
-            hasExistingStream:
-                runtimeStreamsByJob.has(jobId),
-
-            hasRuntimeConnection:
-                runtimeConnections.has(jobId),
-
-            hasSession:
-                runtimeSessions.has(jobId),
-
-            stack:
-            new Error().stack
+function switchActiveRuntimeStream(jobId, handlers) {
+    const previousJobId = activeJobId;
+    const session = getRuntimeSession(jobId);
+    if (jobId === previousJobId && activeRuntimeStream && session &&
+        !session.reconnectState.closedManually && !session.reconnectState.terminallyClosed) {
+        if (handlers) {
+            session.handlers = handlers;
+            runtimeListeners.set(jobId, handlers);
         }
-    );
-
-    if (existingStream) {
-
-        console.log(
-            "[SSE] existing stream reused",
-            jobId
-        );
-
-        activeRuntimeStream =
-            existingStream;
-
-        activeJobId = jobId;
-
-        orchestrateRuntimePanelRerender(jobId);
-
-        return;
+        return activeRuntimeStream;
     }
 
-    // encerra stream global anterior
-    if (activeRuntimeStream) {
-
-        console.log(
-            "[RUNTIME STREAM] closing previous active stream"
-        );
-
-        if (activeJobId) {
-
-            runtimeStreamsByJob.delete(
-                activeJobId
-            );
-        }
-
-        activeRuntimeStream.close();
-
-        activeRuntimeStream = null;
-    }
-
-    // cria nova stream exclusiva
-    activeRuntimeStream =
-        connectJobRuntimeStream(
-            jobId,
-            handlers
-        );
-
-    runtimeStreamsByJob.set(
-        jobId,
-        activeRuntimeStream
-    );
-
+    closeActiveRuntimeStream();
+    activeJobId = jobId;
+    activeRuntimeStream = connectJobRuntimeStream(jobId, handlers || {});
+    runtimeStreamsByJob.set(jobId, activeRuntimeStream);
+    localStorage.setItem("activeRuntimeJobId", jobId);
+    if (previousJobId) updateJobRuntimeCard(previousJobId);
+    updateJobRuntimeCard(jobId);
     return activeRuntimeStream;
+}
+
+function closeActiveRuntimeStream() {
+    const jobId = activeJobId;
+    if (!jobId) return;
+
+    runtimeStreamsByJob.delete(jobId);
+    activeRuntimeStream?.close();
+    activeRuntimeStream = null;
+    activeJobId = null;
+    if (localStorage.getItem("activeRuntimeJobId") === jobId) {
+        localStorage.removeItem("activeRuntimeJobId");
+    }
 }
 
 function clearLegacyRuntimeTimelineVisuals() {
@@ -374,8 +334,7 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
         );
     }
 
-    runtimeListeners.delete(jobId);
-
+    session.handlers = handlers;
     runtimeListeners.set(jobId, handlers);
 
     function connect() {
@@ -466,14 +425,6 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
                 { jobId }
             );
 
-            session.handlers =
-                handlers;
-
-            runtimeListeners.set(
-                jobId,
-                handlers
-            );
-
             runtimeConnections.set(
                 jobId,
                 reusableConnection
@@ -500,13 +451,12 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
         );
 
         const eventSource =
-            new EventSource(`/jobs/${jobId}/events`);
+            new EventSource(`/jobs/${encodeURIComponent(jobId)}/events`);
 
         session.eventSource =
             eventSource;
 
-        session.handlers =
-            handlers;
+        session.handlers = runtimeListeners.get(jobId);
 
         runtimeConnections.set(jobId, eventSource);
 
@@ -525,6 +475,8 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
         };
 
         eventSource.onerror = () => {
+            if (session.eventSource !== eventSource) return;
+            runtimeConnectionLocks.delete(jobId);
 
             console.warn(
                 "[SSE] disconnected:",
@@ -597,6 +549,7 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
                 (event) => {
 
                     try {
+                        if (activeJobId !== jobId || session.eventSource !== eventSource) return;
 
                         console.log(
                             "[SSE RAW EVENT]",
@@ -643,7 +596,7 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
                                 jobId
                             );
 
-                            window.RuntimeSessionManager.cleanupRuntimeSession(jobId)
+                            finishJobMonitoring(jobId);
 
                             return;
                         }
@@ -661,8 +614,16 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
                             return;
                         }
 
-                        const payload =
-                            JSON.parse(raw);
+                        const payload = JSON.parse(raw);
+                        if (payload?.jobId !== jobId) return;
+                        if (!payload.status) {
+                            const terminalStatus = {
+                                job_completed: "DONE",
+                                job_failed: "FAILED",
+                                dlq_transition: "FAILED"
+                            }[eventName];
+                            if (terminalStatus) payload.status = terminalStatus;
+                        }
 
                         const runtimeState =
                             runtimeStateStore.get(jobId);
@@ -697,8 +658,8 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
                             payload
                         );
 
-                        const listener =
-                            runtimeListeners.get(jobId);
+                        renderJobRuntime(jobId, updatedRuntimeState);
+                        const listener = runtimeListeners.get(jobId);
 
                         if (
                             listener &&
@@ -710,6 +671,7 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
                                 payload
                             );
                         }
+                        if (updatedRuntimeState?.isTerminal) finishJobMonitoring(jobId);
 
                     } catch (err) {
 
@@ -745,8 +707,8 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
 
             try {
 
-                const data =
-                    await fetchJobDetails(jobId);
+                const version = runtimeStateStore.get(jobId)?.version;
+                const data = await fetchJobDetails(jobId);
 
                 if (!data?.data) {
                     return;
@@ -755,6 +717,7 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
                 const job = data.data;
 
                 if (
+                    getRuntimeSession(jobId) !== session ||
                     !isActiveRuntimeJob(
                         job.id,
                         activeJobId
@@ -770,76 +733,26 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
                     return;
                 }
 
-                // ========================================
-                // HYDRATE SUMMARY
-                // ========================================
+                if (activeDetailsJobId === jobId) {
+                    runtimeRenderer.hydrateJobSummary(job);
+                }
+                const state = runtimeStateStore.get(jobId);
+                if (!state || state.isTerminal) return;
 
-                if (
-                    !isActiveDetailsJob(
-                        job.id,
-                        activeDetailsJobId
-                    )
-                ) {
-
-                    console.log(
-                        "[FALLBACK IGNORE] details ownership mismatch",
-                        job.id,
-                        activeDetailsJobId
+                if (isFinishedJob(job.status)) {
+                    const terminal = runtimeStateApi.applyRuntimeMutation(
+                        jobId, "stage_changed",
+                        { jobId, status: job.status, stage: job.stage }, "fallback"
                     );
-
+                    renderJobRuntime(jobId, terminal);
+                    runtimeListeners.get(jobId)?.onEvent?.("stage_changed", job);
+                    finishJobMonitoring(jobId);
                     return;
                 }
-
-                runtimeRenderer.hydrateJobSummary(job);
-
-                // ========================================
-                // HYDRATE TRANSCRIPTION STATUS
-                // ========================================
-
-                const runtimeState =
-                    runtimeStateStore.get(job.id);
-
-                if (
-                    runtimeState &&
-                    job.status === "PROCESSING"
-                ) {
-
-                    // TERMINAL IMMUTABILITY
-                    if (runtimeState.isTerminal) {
-
-                        console.log(
-                            "[FALLBACK TERMINAL IGNORE]",
-                            job.id
-                        );
-
-                        return;
-                    }
-
-                    runtimeHydration.hydrateProcessingStageState(
-                        runtimeState,
-                        job
-                    );
-
-                    console.log(
-                        "[FALLBACK STORE UPDATE APPLIED]",
-                        {
-                            jobId: job.id,
-                            stage: runtimeState.stage
-                        }
-                    );
-
-                    orchestrateRuntimePanelRerender(job.id);
-                }
-
-                // ========================================
-                // TERMINAL JOB
-                // ========================================
-
-                if (
-                    runtimeLifecycle.shouldCleanupTerminalJob(job)
-                ) {
-
-                    window.RuntimeSessionManager.cleanupRuntimeSession(jobId)
+                if (job.status === "PROCESSING" && state.version === version &&
+                    (version === 0 || session.eventSource?.readyState !== EventSource.OPEN)) {
+                    hydrateJobRuntime(state, job);
+                    renderJobRuntime(jobId, state);
                 }
 
             } catch (err) {
@@ -887,65 +800,39 @@ function onSearchInput(value) {
 }
 
 async function search() {
-    const statusEl = document.getElementById("status");
-    const resultsEl = document.getElementById("results");
-    const detailsEl = document.getElementById("details");
+    const query = document.getElementById("searchInput").value.trim();
+    if (!query) return;
 
-    const q = document.getElementById("searchInput").value;
-    const inputEl = document.getElementById("searchInput");
-    const searchBtn = document.querySelector(".btn-secondary");
-
+    const requestId = ++resultsRequestId;
+    const status = document.getElementById("status");
     currentMode = "search";
-
-    // parar polling SEMPRE
-    if (jobsRefreshTimeout) {
-        clearTimeout(jobsRefreshTimeout);
-    }
+    lastQuery = query;
+    clearTimeout(jobsRefreshTimeout);
+    jobsRefreshTimeout = null;
     pollingActive = false;
-
-    if (!q || q.trim().length === 0) {
-        return;
-    }
-
-    lastQuery = q;
-
-    if (searchBtn) searchBtn.disabled = true;
-
-    statusEl.innerText = "Buscando...";
-    resultsEl.innerHTML = "";
+    status.textContent = "Buscando...";
 
     try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 5000);
-
-        const data = await searchJobs(q);
-
-        clearTimeout(timeout);
-
-        if (!data?.data?.items || data.data.items.length === 0) {
-            statusEl.innerText = "";
-
-            resultsEl.innerHTML = `
-                <div class="empty-state">
-                    <strong>Nenhum resultado encontrado</strong><br/>
-                    <small>Tente termos diferentes</small>
-                   </div>
-            `;
-            return;
-        }
-
-        statusEl.innerText = "";
-        renderResults(data.data.items);
-
-    } catch (err) {
-        console.error("Erro na busca:", err);
-        statusEl.innerText = "Erro ao buscar. Tente novamente.";
-    }finally {
-        if (searchBtn) searchBtn.disabled = false;
+        const response = await searchJobs(query);
+        if (requestId !== resultsRequestId) return;
+        const items = response?.data?.items || [];
+        renderResults(items);
+        status.textContent = items.length ? "" : "Nenhum resultado encontrado";
+    } catch (error) {
+        if (requestId !== resultsRequestId) return;
+        console.error("Erro na busca:", error);
+        status.textContent = "Erro ao buscar. Tente novamente.";
     }
 }
 
 function clearSearch() {
+    resultsRequestId++;
+    clearTimeout(debounceTimer);
+    clearTimeout(jobsRefreshTimeout);
+    jobsRefreshTimeout = null;
+    pollingActive = false;
+    currentMode = "idle";
+    activeDetailsJobId = null;
     const inputEl = document.getElementById("searchInput");
     const resultsEl = document.getElementById("results");
     const detailsEl = document.getElementById("details");
@@ -956,12 +843,12 @@ function clearSearch() {
     detailsEl.innerHTML = "";
     statusEl.innerText = "";
 
-    activeJobId = null;
-
     lastQuery = "";
 }
 
 function resetUI() {
+    resultsRequestId++;
+    activeDetailsJobId = null;
 
     // ===== PARAR PROCESSOS =====
     if (jobsRefreshTimeout) {
@@ -982,7 +869,7 @@ function resetUI() {
     pollingActive = false;
 
     // ===== RESET ESTADO GLOBAL =====
-    activeJobId = null;
+    closeActiveRuntimeStream();
     lastQuery = "";
     currentMode = "idle";
 
@@ -1127,160 +1014,233 @@ function getRuntimeStageLabel(
 }
 
 function renderResults(items) {
-    const resultsEl = document.getElementById("results");
-    resultsEl.innerHTML = "";
+    const results = document.getElementById("results");
+    const remaining = new Map(Array.from(results.children, card => [card.dataset.jobId, card]));
 
-    // reset do select-all e contador
-    const selectAll = document.getElementById("selectAll");
-    if (selectAll) selectAll.checked = false;
+    items.forEach((item, index) => {
+        const jobId = String(item.jobId);
+        const card = remaining.get(jobId) || createJobCard(jobId);
+        remaining.delete(jobId);
+        updateJobCard(card, item);
+        const current = results.children[index];
+        if (current !== card) results.insertBefore(card, current || null);
+    });
+
+    remaining.forEach(card => card.remove());
     updateSelectedCount();
+    syncSelectAll();
+}
 
-    items.forEach(item => {
-        const div = document.createElement("div");
-        div.className = "result-item";
-
-        if (item.jobId === activeJobId) {
-            div.style.background = "#e3f2fd";
-        }
-
-        div.onclick = () => {
-            activeJobId = item.jobId;
-
-            // ========================================
-            // ACTIVE RUNTIME STREAM OWNERSHIP
-            // ========================================
-            switchActiveRuntimeStream(
-                item.jobId,
-                {
-                    onEvent(eventName, payload) {
-
-                        const runtimeState =
-                            runtimeStateStore.get(
-                                payload.jobId
-                            );
-
-                        if (
-                            runtimeState &&
-                            isTerminalRuntime(runtimeState)
-                        ) {
-
-                            console.log(
-                                "[SSE TERMINAL IGNORE]",
-                                payload.jobId,
-                                runtimeState.status
-                            );
-
-                            return;
-                        }
-
-                        if (!payload || payload.jobId !== activeJobId ) {
-
-                            console.log(
-                                "[JOB SWITCH IGNORE]",
-                                payload?.jobId,
-                                activeJobId
-                            );
-
-                            return;
-                        }
-
-                        if (!runtimeState) {
-                            return;
-                        }
-
-                        orchestrateRuntimePanelRerender(
-                            payload.jobId
-                        );
-                    }
-                }
-            );
-
-            const detailsEl = document.getElementById("details");
-
-            document.querySelectorAll(".result-item").forEach(el => {
-                el.style.background = "";
-            });
-
-            div.style.background = "#e3f2fd";
-            detailsEl.innerHTML = "Carregando detalhes...";
-
-            div.style.pointerEvents = "none";
-
-            loadDetails(item.jobId)
-                .finally(() => {
-                    div.style.pointerEvents = "auto";
-                });
-        };
-
-        div.ondblclick = () => {
-            window.open(`/job.html?jobId=${encodeURIComponent(item.jobId)}`, "_blank", "noopener,noreferrer");
-        };
-
-        div.innerHTML = `
-            <div style="display:flex; gap:10px; align-items:flex-start;">
-
-                <!-- THUMBNAIL -->
-                <div style="flex-shrink:0;">
-                    <img 
-                        src="${frontendSecurity.escapeHtml(frontendSecurity.safeHttpUrl(item.thumbnailUrl, window.location.href))}"
-                        alt="thumb"
-                        style="width:120px; height:90px; object-fit:cover; border-radius:6px; background:#eee;"
-                        onerror="this.style.display='none'"
-                    />
+function createJobCard(jobId) {
+    const card = document.createElement("div");
+    card.className = "result-item";
+    card.dataset.jobId = jobId;
+    card.innerHTML = `
+        <div class="result-header"><input type="checkbox" class="select-item"></div>
+        <div class="result-link"><div class="result-content">
+            <div class="result-thumbnail"><img alt="" style="display:none"></div>
+            <div class="result-information">
+                <div class="result-title"></div>
+                <div class="result-snippet"></div>
+                <div class="result-meta">
+                    <span class="meta-status"></span>
+                    <span class="meta-date"></span>
+                    <span class="meta-score" hidden></span>
+                    <a class="result-open-label" target="_blank" rel="noopener noreferrer">Abrir Workspace →</a>
                 </div>
-
-                <!-- CONTEÚDO -->
-                <div style="flex:1;">
-
-                    <div class="result-header">
-                        <input type="checkbox"
-                                class="select-item"
-                                data-id="${frontendSecurity.escapeHtml(item.jobId)}" />
+                <div class="job-runtime" style="display:none">
+                    <span data-runtime-stage></span>
+                    <div class="job-runtime-progress" hidden>
+                        <progress max="100" value="0"></progress>
+                        <span data-runtime-progress-label></span>
                     </div>
-
-                    <div class="result-title">
-                        ${frontendSecurity.escapeHtml(item.title || "(sem título)")}
-                    </div>
-
-                    <div class="result-snippet">
-                        ${frontendSecurity.escapeHighlightedSnippet(item.snippet || "(sem snippet)")}
-                    </div>
-
-                    <div class="result-meta">
-                        <span class="meta-status">${getStatusLabel(item.status)}</span>
-                        <span class="meta-date">${new Date(item.createdAt).toLocaleString()}</span>
-                        ${item.finalScore ? `<span class="meta-score">Score: ${item.finalScore.toFixed(2)}</span>` : ""}
-                    </div>
-
+                </div>
+                <div class="job-runtime-actions">
+                    <button type="button" class="btn-secondary" data-job-details>Ver detalhes</button>
+                    <button type="button" class="btn-secondary" data-monitor-job hidden>Acompanhar</button>
+                    <button type="button" class="btn-danger" data-cancel-job hidden>Cancelar</button>
                 </div>
             </div>
-        `;
+        </div></div>
+    `;
 
-        const checkbox = div.querySelector(".select-item");
-
-        checkbox.addEventListener("click", (event) => {
-            event.stopPropagation();
-            updateSelectedCount();
-            syncSelectAll();
-        });
-
-
-        resultsEl.appendChild(div);
-
-        if (activeJobId) {
-
-            const activeCard =
-                document.querySelector(
-                    `.select-item[data-id="${activeJobId}"]`
-                );
-
-            if (activeCard) {
-
-                activeCard.closest(".result-item")
-                    .style.background = "#e3f2fd";
-            }
+    const checkbox = card.querySelector(".select-item");
+    checkbox.dataset.id = jobId;
+    checkbox.addEventListener("change", () => {
+        updateSelectedCount();
+        syncSelectAll();
+    });
+    const image = card.querySelector("img");
+    image.addEventListener("error", () => { image.style.display = "none"; });
+    card.querySelector("[data-job-details]").addEventListener("click", () => openJobDetails(jobId));
+    card.querySelector("[data-monitor-job]").addEventListener("click", () => monitorJobRuntime(jobId));
+    const cancel = card.querySelector("[data-cancel-job]");
+    cancel.addEventListener("click", () => cancelJobFromCard(jobId, cancel));
+    card.addEventListener("click", event => {
+        if (!event.target.closest("button, input, a")) openJobDetails(jobId);
+    });
+    card.addEventListener("dblclick", event => {
+        if (!event.target.closest("button, input, a")) {
+            window.open(card.querySelector(".result-open-label").href, "_blank", "noopener,noreferrer");
         }
     });
+    return card;
+}
+
+function updateJobCard(card, item) {
+    const jobId = card.dataset.jobId;
+    const title = item.title || "(sem título)";
+    card.dataset.listedStatus = item.status;
+    card.style.background = jobId === activeDetailsJobId ? "#e3f2fd" : "";
+    card.querySelector(".select-item").setAttribute("aria-label", `Selecionar Job ${title}`);
+    const link = card.querySelector(".result-open-label");
+    link.href = `/job.html?jobId=${encodeURIComponent(jobId)}`;
+    link.setAttribute("aria-label", `Abrir Workspace: ${title}`);
+
+    const image = card.querySelector("img");
+    const thumbnailUrl = frontendSecurity.safeHttpUrl(item.thumbnailUrl, window.location.href);
+    if (thumbnailUrl && image.getAttribute("src") !== thumbnailUrl) {
+        image.src = thumbnailUrl;
+        image.style.display = "";
+    } else if (!thumbnailUrl) {
+        image.removeAttribute("src");
+        image.style.display = "none";
+    }
+
+    card.querySelector(".result-title").textContent = title;
+    const snippet = card.querySelector(".result-snippet");
+    const safeSnippet = frontendSecurity.escapeHighlightedSnippet(item.snippet || "(sem snippet)");
+    if (snippet.innerHTML !== safeSnippet) snippet.innerHTML = safeSnippet;
+    card.querySelector(".meta-status").textContent = getStatusLabel(item.status);
+    card.querySelector(".meta-date").textContent = new Date(item.createdAt).toLocaleString();
+    const score = card.querySelector(".meta-score");
+    score.hidden = !Number.isFinite(item.finalScore);
+    score.textContent = score.hidden ? "" : `Score: ${item.finalScore.toFixed(2)}`;
+    updateJobRuntimeCard(jobId, card);
+}
+
+function openJobDetails(jobId) {
+    const card = findJobCard(jobId);
+    if (card?.dataset.listedStatus === "PROCESSING" && !runtimeStateStore.get(jobId)?.isTerminal) {
+        monitorJobRuntime(jobId);
+    }
+    document.querySelectorAll(".result-item").forEach(item => {
+        item.style.background = item.dataset.jobId === jobId ? "#e3f2fd" : "";
+    });
+    return loadDetails(jobId);
+}
+
+function findJobCard(jobId) {
+    return Array.from(document.getElementById("results").children)
+        .find(card => card.dataset.jobId === jobId);
+}
+
+function isFinishedJob(status) {
+    return status === "DONE" || status === "FAILED" || status === "CANCELED";
+}
+
+function hydrateJobRuntime(state, job) {
+    state.status = job.status;
+    if (job.stage) state.stage = job.stage;
+    else runtimeHydration.hydrateProcessingStageState(state, job);
+}
+
+function updateJobRuntimeCard(jobId, card = findJobCard(jobId)) {
+    if (!card) return;
+
+    const state = runtimeStateStore.get(jobId);
+    const listedStatus = card.dataset.listedStatus;
+    const status = listedStatus === "PROCESSING" ? state?.status || listedStatus : listedStatus;
+    const processing = status === "PROCESSING" && !state?.isTerminal;
+    card.dataset.jobStatus = status;
+    card.querySelector(".meta-status").textContent = getStatusLabel(status);
+
+    const runtime = card.querySelector(".job-runtime");
+    runtime.style.display = processing ? "" : "none";
+    if (processing) {
+        const stage = state?.stage ? getRuntimeStageLabel(state.stage, status) : "aguardando atualização";
+        const progress = Math.max(0, Math.min(100, state?.progress || 0));
+        runtime.querySelector("[data-runtime-stage]").textContent = `Etapa: ${stage}`;
+        runtime.querySelector(".job-runtime-progress").hidden = !progress;
+        runtime.querySelector("progress").value = progress;
+        runtime.querySelector("[data-runtime-progress-label]").textContent = `${progress.toFixed(1)}%`;
+    }
+
+    const monitor = card.querySelector("[data-monitor-job]");
+    monitor.hidden = !processing;
+    monitor.textContent = activeJobId === jobId && activeRuntimeStream ? "Acompanhando" : "Acompanhar";
+    card.querySelector("[data-cancel-job]").hidden = !processing;
+}
+
+function renderJobRuntime(jobId, state) {
+    updateJobRuntimeCard(jobId);
+    if (state && activeDetailsJobId === jobId) {
+        const status = document.querySelector("#details [data-job-status]");
+        if (status && state.status) status.textContent = getStatusLabel(state.status);
+        orchestrateRuntimePanelRerender(jobId);
+    }
+}
+
+function finishJobMonitoring(jobId) {
+    if (activeJobId === jobId) closeActiveRuntimeStream();
+    updateJobRuntimeCard(jobId);
+    return refreshJobResults();
+}
+
+async function monitorJobRuntime(jobId) {
+    const stream = switchActiveRuntimeStream(jobId);
+    try {
+        const response = await fetchJobDetails(jobId);
+        if (activeJobId !== jobId || activeRuntimeStream !== stream) return;
+        const job = response.data;
+        const state = runtimeStateStore.get(jobId);
+        if (!state || state.isTerminal) return;
+
+        if (isFinishedJob(job.status)) {
+            const terminal = runtimeStateApi.applyRuntimeMutation(
+                jobId, "stage_changed", { jobId, status: job.status, stage: job.stage }, "fallback"
+            );
+            renderJobRuntime(jobId, terminal);
+            await finishJobMonitoring(jobId);
+        } else if (job.status === "PROCESSING" && state.version === 0) {
+            hydrateJobRuntime(state, job);
+            renderJobRuntime(jobId, state);
+        }
+    } catch (error) {
+        console.warn("Erro ao carregar etapa do Job:", error);
+    }
+}
+
+async function cancelJobFromCard(jobId, button) {
+    if (cancelingJobIds.has(jobId)) return;
+    cancelingJobIds.add(jobId);
+    if (button) {
+        button.disabled = true;
+        button.textContent = "Cancelando...";
+    }
+    const status = document.getElementById("status");
+
+    try {
+        const response = await fetch(`/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+        if (!response.ok) throw new Error("Não foi possível cancelar o Job");
+
+        if (!runtimeStateStore.has(jobId)) runtimeStateStore.set(jobId, createCanonicalRuntimeState(jobId));
+        const state = runtimeStateApi.applyRuntimeMutation(
+            jobId, "stage_changed", { jobId, status: "CANCELED" }, "fallback"
+        );
+        renderJobRuntime(jobId, state);
+        await finishJobMonitoring(jobId);
+        status.textContent = "Job cancelado";
+    } catch (error) {
+        console.error("Erro ao cancelar Job:", error);
+        status.textContent = "Erro ao cancelar Job";
+    } finally {
+        cancelingJobIds.delete(jobId);
+        if (button) {
+            button.disabled = false;
+            button.textContent = "Cancelar";
+        }
+    }
 }
 
 function getSelectedJobIds() {
@@ -1318,32 +1278,17 @@ async function deleteAll() {
 }
 
 async function loadDetails(jobId) {
-    const detailsEl = document.getElementById("details");
-
-    detailsEl.innerHTML = "Carregando detalhes...";
+    const details = document.getElementById("details");
+    activeDetailsJobId = jobId;
+    details.textContent = "Carregando detalhes...";
 
     try {
-        const data = await fetchJobDetails(jobId);
-
-        if (jobId !== activeJobId) {
-
-            console.log(
-                "[DETAIL LOAD IGNORE] stale async response",
-                {
-                    requestedJobId: jobId,
-                    activeJobId
-                }
-            );
-
-            // evita overwrite visual tardio
-            return;
-        }
-
-        renderLegacyDetailsShellBridge(data.data);
-
-    } catch (err) {
-        console.error("Erro ao carregar detalhes:", err);
-        detailsEl.innerHTML = "Erro ao carregar detalhes";
+        const response = await fetchJobDetails(jobId);
+        if (activeDetailsJobId === jobId) renderLegacyDetailsShellBridge(response.data);
+    } catch (error) {
+        if (activeDetailsJobId !== jobId) return;
+        console.error("Erro ao carregar detalhes:", error);
+        details.textContent = "Erro ao carregar detalhes";
     }
 }
 
@@ -1598,14 +1543,8 @@ async function ingest() {
 
         const jobId = data.data.jobId;
 
-        loadJobs();
-
-        activeJobId = jobId;
-
-        localStorage.setItem(
-            "activeRuntimeJobId",
-            jobId
-        );
+        if (currentMode === "search") search();
+        else loadJobs();
 
         statusEl.innerText = `Job criado: ${jobId}`;
         urlInput.value = "";
@@ -1618,127 +1557,17 @@ async function ingest() {
         // START REALTIME SSE
         // ========================================
 
+        if (isFinishedJob(data.data.status)) return;
+
         switchActiveRuntimeStream(jobId, {
-
             onEvent(eventName, payload) {
-
-                const runtimeState =
-                    runtimeStateStore.get(
-                        payload.jobId
-                    );
-
-                if (
-                    runtimeState &&
-                    isTerminalRuntime(runtimeState)
-                ) {
-
-                    console.log(
-                        "[SSE TERMINAL IGNORE]",
-                        payload.jobId,
-                        runtimeState.status
-                    );
-
-                    return;
-                }
-
-                if (!payload || payload.jobId !== activeJobId) {
-
-                    console.log(
-                        "[SSE IGNORE] inactive job event",
-                        payload?.jobId,
-                        activeJobId
-                    );
-
-                    return;
-                }
-
-                console.log(
-                    "[RUNTIME EVENT]",
-                    eventName,
-                    payload
-                );
-
-                // garante render realtime do painel ativo
-                if (
-                    !document.getElementById("runtime-stage")
-                ) {
-
-                    renderLegacyDetailsShellBridge({
-                        id: payload.jobId,
-                        status: payload.status,
-                        stage: payload.stage,
-                        transcription: "",
-                        summary: "",
-                        createdAt: Date.now()
-                    });
-                }
-
-                // ========================================
-                // STORE-FIRST RUNTIME RENDER
-                // ========================================
-
-                if (runtimeState) {
-
-                    // limite memória
-                    if (
-                        runtimeState.timeline.length > 50
-                    ) {
-
-                        runtimeState.timeline.shift();
-                    }
-
-                    console.log(
-                        "[RUNTIME STORE UPDATED]",
-                        {
-                            jobId: payload.jobId,
-                            event: eventName,
-                            stage: runtimeState.stage,
-                            progress:
-                            runtimeState.progress,
-                            timeline:
-                            runtimeState.timeline.length
-                        }
-                    );
-
-                    orchestrateRuntimePanelRerender(
-                        payload.jobId
-                    );
-                }
-
-                // ========================================
-                // SSE-FIRST RUNTIME UI
-                // ========================================
-
-                // evita conflito com polling legacy
-                if (
-                    eventName === "job_completed" ||
-                    eventName === "job_failed"
-                ) {
-
-                    runtimeState.status =
-                        eventName === "job_completed"
-                            ? "DONE"
-                            : "FAILED";
-
-                    updateIngestUI({
-                        status:
-                            eventName === "job_completed"
-                                ? "DONE"
-                                : "FAILED",
-
-                        summary: "",
-
-                        transcription: ""
-                    });
+                if (payload.status === "DONE") {
+                    statusEl.textContent = "✔ Processamento concluído";
+                } else if (payload.status === "FAILED") {
+                    statusEl.textContent = "❌ Falha no processamento";
                 }
             }
         });
-
-        // SSE-FIRST MODE
-        // polling legacy desativado temporariamente
-        console.log(
-            "[INGEST] SSE realtime mode ativo"
-        );
 
     } catch (err) {
         console.error("Erro no ingest:", err);
@@ -2029,70 +1858,36 @@ function updateIngestUI(job, elapsedSec = null) {
 }
 
 async function loadJobs() {
-    const statusEl = document.getElementById("status");
-    const resultsEl = document.getElementById("results");
-    const detailsEl = document.getElementById("details");
-
+    const requestId = ++resultsRequestId;
+    const status = document.getElementById("status");
+    const filter = document.getElementById("statusFilter")?.value || "";
+    const sort = document.getElementById("sortOrder")?.value || "desc";
     currentMode = "jobs";
     pollingActive = true;
-
-    if (!jobsRefreshTimeout) {
-        resultsEl.innerHTML = "";
-        detailsEl.innerHTML = "";
-        statusEl.innerText = "Carregando jobs...";
-    }
+    clearTimeout(jobsRefreshTimeout);
+    jobsRefreshTimeout = null;
+    if (!document.getElementById("results").children.length) status.textContent = "Carregando jobs...";
 
     try {
-        // leitura segura dos filtros
-        const statusElFilter = document.getElementById("statusFilter");
-        const sortEl = document.getElementById("sortOrder");
+        const response = await jobsApi.fetchJobs({ status: filter, sort, limit: 20 });
+        if (requestId !== resultsRequestId) return;
+        const items = response?.data?.items || [];
+        renderResults(items);
+        status.textContent = items.length ? "" : "Nenhum job encontrado";
 
-        const status = statusElFilter ? statusElFilter.value : "";
-        const sort = sortEl ? sortEl.value : "";
-
-        // montagem da URL
-        let url = `/jobs?limit=20`;
-
-        if (status) {
-            url += `&status=${status}`;
+        if (pollingActive && items.some(item => item.status === "PROCESSING")) {
+            jobsRefreshTimeout = setTimeout(loadJobs, 4000);
         }
-
-        url += `&sort=createdAt`;
-
-        if (sort) {
-            url += `&order=${sort}`;
-        }
-
-        const data = await jobsApi.fetchJobs({
-            status,
-            sort,
-            limit: 20
-        });
-
-        if (!data?.data?.items || data.data.items.length === 0) {
-            statusEl.innerText = "Nenhum job encontrado";
-            return;
-        }
-
-        statusEl.innerText = "";
-
-        renderResults(data.data.items);
-
-        // 🔁 auto refresh inteligente (controlado)
-        const hasProcessing = data.data.items.some(i => i.status === "PROCESSING");
-
-        if (hasProcessing && pollingActive && currentMode === "jobs") {
-            if (jobsRefreshTimeout) {
-                clearTimeout(jobsRefreshTimeout);
-            }
-
-            jobsRefreshTimeout = setTimeout(() => loadJobs(), 4000);
-        }
-
-    } catch (err) {
-        console.error("Erro ao carregar jobs:", err);
-        statusEl.innerText = "Erro ao carregar jobs";
+    } catch (error) {
+        if (requestId !== resultsRequestId) return;
+        console.error("Erro ao carregar jobs:", error);
+        status.textContent = "Erro ao carregar jobs";
     }
+}
+
+function refreshJobResults() {
+    if (currentMode === "search") return search();
+    if (currentMode === "jobs") return loadJobs();
 }
 
 async function stopPolling() {
@@ -2103,41 +1898,8 @@ async function stopPolling() {
         return;
     }
 
-    if (activeJobId) {
-
-        try {
-
-            await fetch(
-                `/jobs/${activeJobId}/cancel`,
-                {
-                    method: "POST"
-                }
-            );
-
-            // ========================================
-            // TERMINAL RUNTIME CLEANUP
-            // ========================================
-
-            if (activeRuntimeStream) {
-
-                runtimeStreamsByJob.delete(
-                    activeJobId
-                );
-
-                activeRuntimeStream.close();
-
-                activeRuntimeStream = null;
-            }
-
-            activeJobId = null;
-
-        } catch (e) {
-
-            console.error(
-                "Erro ao cancelar job:",
-                e
-            );
-        }
+    if (activeJobId && activeRuntimeStream) {
+        return cancelJobFromCard(activeJobId);
     }
 
     pollingActive = false;
@@ -2187,158 +1949,29 @@ function syncSelectAll() {
     selectAll.checked = all.length > 0 && all.length === checked.length;
 }
 
-function restoreRecoveredRuntimeSession(
-    savedJobId,
-    job
-) {
-
-    activeJobId = savedJobId;
-
-    renderLegacyDetailsShellBridge(job);
-}
-
-function restoreRecoveredRuntimeStream(
-    savedJobId
-) {
-
-    if (
-        runtimeConnections.has(savedJobId)
-    ) {
-
-        console.log(
-            "[RUNTIME RECOVERY] connection already active"
-        );
-
-        return;
-    }
-
-    switchActiveRuntimeStream(
-        savedJobId,
-        {
-            onEvent(eventName, payload) {
-
-                const runtimeState =
-                    runtimeStateStore.get(
-                        payload.jobId
-                    );
-
-                if (
-                    runtimeState &&
-                    isTerminalRuntime(runtimeState)
-                ) {
-
-                    console.log(
-                        "[SSE TERMINAL IGNORE]",
-                        payload.jobId,
-                        runtimeState.status
-                    );
-
-                    return;
-                }
-
-                if (!payload || payload.jobId !== activeJobId ) {
-
-                    console.log(
-                        "[RECOVERY SSE IGNORE] inactive payload",
-                        payload?.jobId,
-                        activeJobId
-                    );
-
-                    return;
-                }
-
-                if (!runtimeState) {
-
-                    console.warn(
-                        "[RECOVERY SSE] missing runtime state",
-                        payload.jobId
-                    );
-
-                    return;
-                }
-
-                console.log(
-                    "[RECOVERY STORE UPDATED]",
-                    {
-                        jobId: payload.jobId,
-                        event: eventName,
-                        stage: runtimeState.stage,
-                        progress:
-                        runtimeState.progress,
-                        timeline:
-                        runtimeState.timeline.length
-                    }
-                );
-
-                orchestrateRuntimePanelRerender(
-                    payload.jobId
-                );
-            }
-        }
-    );
-}
-
 async function bootstrapRuntimeRecovery() {
-
-    const savedJobId =
-        localStorage.getItem(
-            "activeRuntimeJobId"
-        );
-
-    if (!savedJobId) {
-        return;
-    }
+    const jobId = localStorage.getItem("activeRuntimeJobId");
+    if (!jobId) return;
 
     try {
-
-        const res =
-            await fetch(`/jobs/${savedJobId}`);
-
-        if (!res.ok) {
+        const response = await fetchJobDetails(jobId);
+        if (activeJobId || localStorage.getItem("activeRuntimeJobId") !== jobId) return;
+        const job = response.data;
+        if (isFinishedJob(job.status)) {
+            localStorage.removeItem("activeRuntimeJobId");
             return;
         }
+        if (job.status !== "PROCESSING") return;
 
-        const data = await res.json();
-
-        if (!data?.success || !data?.data) {
-            return;
+        switchActiveRuntimeStream(jobId);
+        if (!activeDetailsJobId) renderLegacyDetailsShellBridge(job);
+        const state = runtimeStateStore.get(jobId);
+        if (state?.version === 0) {
+            hydrateJobRuntime(state, job);
+            renderJobRuntime(jobId, state);
         }
-
-        const job = data.data;
-
-        // job finalizado
-        if (
-            job.status === "DONE" ||
-            job.status === "FAILED"
-        ) {
-
-            localStorage.removeItem(
-                "activeRuntimeJobId"
-            );
-
-            return;
-        }
-
-        restoreRecoveredRuntimeSession(
-            savedJobId,
-            job
-        );
-
-        restoreRecoveredRuntimeStream(
-            savedJobId
-        );
-
-        console.log(
-            "[RUNTIME RECOVERY] restored:",
-            savedJobId
-        );
-
-    } catch (err) {
-
-        console.error(
-            "[RUNTIME RECOVERY ERROR]",
-            err
-        );
+    } catch (error) {
+        console.error("Erro ao recuperar acompanhamento:", error);
     }
 }
 
@@ -2348,6 +1981,6 @@ window.addEventListener(
 
         validateSubsystemBootstrap();
 
-        await bootstrapRuntimeRecovery();
+        await Promise.all([loadJobs(), bootstrapRuntimeRecovery()]);
     }
 );

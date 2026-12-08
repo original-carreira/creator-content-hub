@@ -64,7 +64,6 @@ import com.creatorcontenthub.infrastructure.adapter.PythonTextProcessorAdapter
 import com.creatorcontenthub.infrastructure.adapter.TxtExporterAdapter
 import com.creatorcontenthub.infrastructure.cleanup.FileCleanupService
 import com.creatorcontenthub.infrastructure.metrics.IngestionMetrics
-import com.creatorcontenthub.infrastructure.concurrency.SemaphoreConcurrencyController
 import com.creatorcontenthub.infrastructure.config.DataSourceFactory
 import com.creatorcontenthub.infrastructure.config.IngestionTimeoutConfig
 import com.creatorcontenthub.infrastructure.metrics.HikariMetrics
@@ -398,11 +397,6 @@ fun Application.module() {
     // CONCORRENCIA / BACKPRESSURE
     // =============================
 
-    val maxConcurrentJobs = 4
-    val acquireTimeoutMillis = 0L
-
-    val concurrencyController = SemaphoreConcurrencyController(maxConcurrentJobs)
-
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     applicationScope.launch {
@@ -419,9 +413,7 @@ fun Application.module() {
         summarizationAdapter,
         jobRepository,
         ingestionMetrics,
-        concurrencyController,
-        acquireTimeoutMillis,
-        com.creatorcontenthub.infrastructure.metrics.IngestionMicrometerMetrics(),
+        ingestionMicrometerMetrics,
         fileStorageService,
         jobProcessor,
         existingJobResolver,

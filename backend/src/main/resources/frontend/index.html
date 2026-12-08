@@ -10,69 +10,87 @@
 <body>
 
 <div class="container home-page">
-    <h1 id="inicio">Creator Content Hub</h1>
+    <header class="home-header">
+        <h1>Creator Content Hub</h1>
+        <nav class="main-navigation" aria-label="Navegação principal">
+            <a href="#inicio">Início</a>
+            <a href="#meus-jobs">Meus Jobs</a>
+        </nav>
+    </header>
 
-    <!-- INGEST -->
-    <div class="ingest-box">
+    <section id="inicio" class="home-section" aria-labelledby="start-work-heading">
+        <div class="section-heading">
+            <h2 id="start-work-heading">Iniciar trabalho</h2>
+            <p>Escolha uma forma de iniciar seu Job.</p>
+        </div>
 
-        <input id="urlInput" class="input-url" placeholder="Cole a URL do vídeo (YouTube)" />
+        <div class="ingest-box">
+            <section class="acquisition-panel" aria-labelledby="youtube-acquisition-title">
+                <h3 id="youtube-acquisition-title">Processar via YouTube</h3>
+                <input id="urlInput" class="input-url" placeholder="Cole a URL do vídeo (YouTube)" />
+                <div class="ingest-actions">
+                    <div class="ingest-actions-top">
+                        <button id="ingestBtn" class="btn-primary" onclick="ingest()">
+                            Processar URL
+                        </button>
+                        <button class="btn-danger" onclick="stopPolling()">
+                            Parar Processamento
+                        </button>
+                    </div>
+                    <button class="btn-secondary btn-clear-url" onclick="clearUrlInput()">
+                        Limpar URL
+                    </button>
+                </div>
+            </section>
 
-        <div class="ingest-actions">
+            <section class="acquisition-panel" aria-labelledby="local-acquisition-title">
+                <h3 id="local-acquisition-title">Adicionar mídia local</h3>
+                <div class="local-file-picker">
+                    <input id="mediaFileInput" class="visually-hidden-file-input" type="file" accept="video/*,audio/*" aria-label="Selecionar arquivo de mídia local" onchange="showSelectedMediaFile(this)" />
+                    <label class="btn-secondary file-select-button" for="mediaFileInput">Selecionar arquivo</label>
+                    <span id="selectedMediaFileName" class="selected-file-name" aria-live="polite">Nenhum arquivo selecionado</span>
+                </div>
+                <button id="localIngestBtn" class="btn-primary" type="button" onclick="ingest()">Processar arquivo</button>
+            </section>
+        </div>
+        <div id="ingestStatus" role="status" aria-live="polite"></div>
+    </section>
 
-            <div class="ingest-actions-top">
-                <button id="ingestBtn" class="btn-primary" onclick="ingest()">
-                    Processar
-                </button>
+    <section id="meus-jobs" class="home-section" aria-labelledby="my-jobs-heading">
+        <div class="section-heading">
+            <h2 id="my-jobs-heading">Meus Jobs</h2>
+            <p>Busque, filtre e abra um Job para continuar o trabalho.</p>
+        </div>
 
-                <button class="btn-danger" onclick="stopPolling()">
-                    Parar Processamento
-                </button>
+        <div class="job-tools">
+            <div class="job-search-row">
+                <input
+                    id="searchInput"
+                    class="search-input"
+                    placeholder="Buscar vídeos, resumos ou ID..."
+                    oninput="onSearchInput(this.value)"
+                />
+                <button class="btn-primary action-btn" onclick="search()">Buscar</button>
+                <button class="btn-secondary action-btn" onclick="clearSearch()">Limpar busca</button>
+                <button class="btn-secondary action-btn" onclick="loadJobs()">Atualizar lista</button>
             </div>
 
-            <button class="btn-secondary btn-clear-url" onclick="clearUrlInput()">
-                Limpar URL
-            </button>
+            <div class="job-filter-row">
+                <select id="statusFilter" class="control action-btn">
+                    <option value="">Todos</option>
+                    <option value="DONE">Concluído</option>
+                    <option value="PROCESSING">Processando</option>
+                    <option value="FAILED">Falhou</option>
+                    <option value="CANCELED">Cancelado</option>
+                </select>
 
-        </div>
+                <select id="sortOrder" class="control action-btn">
+                    <option value="desc">Mais recentes</option>
+                    <option value="asc">Mais antigos</option>
+                </select>
+            </div>
 
-    </div>
-
-    <!-- STATUS DO INGEST -->
-    <div id="ingestStatus"></div>
-
-    <!-- BUSCA -->
-    <div id="meus-jobs" class="search-box">
-
-        <input
-                id="searchInput"
-                class="search-input"
-                placeholder="Buscar vídeos, resumos ou ID..."
-                oninput="onSearchInput(this.value)"
-        />
-
-        <!-- LINHA 1 -->
-        <div class="row-actions">
-            <button class="btn-primary action-btn" onclick="search()">Buscar</button>
-            <button class="btn-secondary action-btn" onclick="loadJobs()">Jobs</button>
-            <button class="btn-secondary action-btn" onclick="clearSearch()">Limpar busca</button>
-        </div>
-
-        <!-- LINHA 2 -->
-        <div class="row-actions">
-            <select id="statusFilter" class="control action-btn">
-                <option value="">Todos</option>
-                <option value="DONE">Concluído</option>
-                <option value="PROCESSING">Processando</option>
-                <option value="FAILED">Falhou</option>
-                <option value="CANCELED">Cancelado</option>
-            </select>
-
-            <select id="sortOrder" class="control action-btn">
-                <option value="desc">Mais recentes</option>
-                <option value="asc">Mais antigos</option>
-            </select>
-
-            <div style="display:flex; align-items:center; gap:8px;">
+            <div class="job-selection-row">
                 <label style="display:flex; align-items:center; gap:4px;">
                     <input type="checkbox" id="selectAll" onchange="toggleSelectAll(this)" />
                     Selecionar todos
@@ -80,26 +98,19 @@
 
                 <span id="selectedCount">0 selecionado(s)</span>
             </div>
+
+            <div class="job-actions-row">
+                <button class="btn-danger action-btn" onclick="deleteSelected()">Deletar selecionados</button>
+                <button class="btn-secondary action-btn" onclick="resetUI()">Limpar tela</button>
+            </div>
         </div>
+        <div id="status" role="status" aria-live="polite"></div>
 
-        <!-- LINHA 3 -->
-        <div class="row-actions">
-            <button class="btn-danger action-btn" onclick="deleteSelected()">Deletar</button>
-            <button class="btn-danger action-btn" onclick="resetUI()">Limpar tudo</button>
+        <div class="content">
+            <div id="results" class="results" aria-label="Lista de Jobs"></div>
+            <div id="details" class="details"></div>
         </div>
-
-
-
-    </div>
-
-    <!-- STATUS GERAL -->
-    <div id="status"></div>
-
-    <!-- RESULTADOS -->
-    <div class="content">
-        <div id="results" class="results"></div>
-        <div id="details" class="details"></div>
-    </div>
+    </section>
 </div>
 
 <script src="state/runtimeState.js"></script>

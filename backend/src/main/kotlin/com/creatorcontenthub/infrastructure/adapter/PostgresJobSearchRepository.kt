@@ -33,6 +33,7 @@ class PostgresJobSearchRepository(
         scored AS (
             SELECT
                 job_id,
+                title,
                 status,
                 created_at,
 
@@ -69,6 +70,7 @@ class PostgresJobSearchRepository(
         )
         SELECT
             job_id,
+            title,
             status,
             created_at,
             snippet,
@@ -149,7 +151,8 @@ class PostgresJobSearchRepository(
                             snippet = rs.getString("snippet") ?: "",
                             rank = rs.getDouble("rank"),
                             recencyScore = rs.getDouble("recency_score"),
-                            finalScore = rs.getDouble("final_score")
+                            finalScore = rs.getDouble("final_score"),
+                            title = rs.getString("title")
                         )
                     )
                 }

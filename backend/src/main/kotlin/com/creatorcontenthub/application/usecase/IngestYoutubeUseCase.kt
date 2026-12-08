@@ -27,8 +27,6 @@ class IngestYoutubeUseCase(
     private val summarizationPort: SummarizationPort,
     private val jobRepository: JobRepository,
     private val metrics: IngestionMetrics,
-    private val concurrencyControl: ConcurrencyControlPort,
-    private val acquireTimeoutMillis: Long,
     private val micrometer: IngestionMicrometerMetrics,
     private val fileStorageService: FileStorageService,
     private val jobProcessor: com.creatorcontenthub.application.pipeline.JobProcessor,
@@ -41,13 +39,6 @@ class IngestYoutubeUseCase(
     fun execute(request: IngestYoutubeRequest, requestId: String): IngestYoutubeResponse {
 
         require(request.url.isNotBlank()) { "URL must not be blank" }
-
-        val acquired = concurrencyControl.tryAcquire(acquireTimeoutMillis)
-
-        if (!acquired) {
-            metrics.incrementQueueRejections()
-            throw TooManyRequestsException()
-        }
 
         val jobId = UUID.randomUUID().toString()
 
@@ -209,7 +200,6 @@ class IngestYoutubeUseCase(
             )
 
         } catch (ex: Exception) {
-            concurrencyControl.release()
             throw ex
         }
     }

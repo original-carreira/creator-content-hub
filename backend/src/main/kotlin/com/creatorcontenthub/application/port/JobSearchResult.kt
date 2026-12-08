@@ -13,7 +13,8 @@ data class JobSearchResult(
     val rank: Double,
     val recencyScore: Double? = null,
     val finalScore: Double? = null,
-    val debug: SearchDebugInfo? = null
+    val debug: SearchDebugInfo? = null,
+    val title: String? = null
 )
 
 interface JobSearchRepository {

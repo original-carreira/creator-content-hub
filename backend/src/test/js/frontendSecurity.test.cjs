@@ -29,6 +29,19 @@ test("allows only HTTP and HTTPS media URLs", () => {
     assert.equal(safeHttpUrl("data:text/html,alert(1)", "http://127.0.0.1:8080/"), "");
 });
 
+test("preserves every search highlight while escaping other markup", () => {
+    const snippet = '<b><span class="highlight">inventário</span></b> e '
+        + '<span class="highlight">inventário</span> '
+        + '<span class="highlight" onclick="window.searchMarker = 1">texto</span>'
+        + '<img src=x onerror="window.searchMarker = 1">';
+
+    assert.equal(escapeHighlightedSnippet(snippet),
+        '<b><span class="highlight">inventário</span></b> e '
+        + '<span class="highlight">inventário</span> '
+        + '&lt;span class=&quot;highlight&quot; onclick=&quot;window.searchMarker = 1&quot;&gt;texto&lt;/span&gt;'
+        + '&lt;img src=x onerror=&quot;window.searchMarker = 1&quot;&gt;');
+});
+
 test("renders workspace titles as text and rejects executable thumbnail schemes", () => {
     const security = { escapeHtml, safeHttpUrl };
     const context = {

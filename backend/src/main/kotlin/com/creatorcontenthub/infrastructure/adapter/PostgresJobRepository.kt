@@ -495,7 +495,7 @@ class PostgresJobRepository(
 
     override fun findWithIdByVideoId(videoId: String): Pair<String, JobState>? {
         val sql = """
-        SELECT job_id, status, created_at, started_at, finished_at,
+        SELECT job_id, status, stage, created_at, started_at, finished_at,
                error_type, error_message,
                transcription, transcript_json, transcription_completed_at,
                summary, summary_completed_at,
