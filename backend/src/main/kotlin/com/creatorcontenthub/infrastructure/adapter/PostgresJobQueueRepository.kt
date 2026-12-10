@@ -65,6 +65,11 @@ class PostgresJobQueueRepository(
                     }
                 }
 
+                if (latest?.second == "PROCESSING" || latest?.second == "PENDING") {
+                    conn.commit()
+                    return false
+                }
+
                 val updatedJobCount = conn.prepareStatement(
                     "UPDATE jobs SET status = 'PROCESSING', finished_at = NULL, error_type = NULL, error_message = NULL WHERE job_id = ?"
                 ).use { stmt ->
@@ -72,11 +77,6 @@ class PostgresJobQueueRepository(
                     stmt.executeUpdate()
                 }
                 check(updatedJobCount == 1) { "Job disappeared while it was being resumed: $jobId" }
-
-                if (latest?.second == "PROCESSING" || latest?.second == "PENDING") {
-                    conn.commit()
-                    return false
-                }
 
                 if (latest != null) {
                     conn.prepareStatement(
