@@ -7,7 +7,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 $bin = Join-Path $PSScriptRoot 'media-tools/bin'
 $launcher = Join-Path $PSScriptRoot 'CreatorContentHub.exe'
 $ytDlp = Join-Path $bin 'yt-dlp.exe'
-foreach ($file in $launcher, $ytDlp, (Join-Path $bin 'ffmpeg.exe'), (Join-Path $bin 'ffprobe.exe')) {
+foreach ($file in $launcher, $ytDlp, (Join-Path $bin 'node.exe'), (Join-Path $bin 'ffmpeg.exe'), (Join-Path $bin 'ffprobe.exe')) {
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Arquivo da distribuição ausente: $file" }
 }
 

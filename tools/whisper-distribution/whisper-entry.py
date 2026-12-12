@@ -1,5 +1,10 @@
 import hashlib
+import sys
 from pathlib import Path
+
+# WhisperLauncher uses isolated Python (-I), which ignores PYTHON* variables.
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
 
 import whisper
 from whisper.transcribe import cli

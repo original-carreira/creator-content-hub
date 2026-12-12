@@ -4,11 +4,13 @@ A distribuição usa CPython **3.11.18 x64**, compilado pela Astral a partir do 
 
 ## Montagem
 
-Use PowerShell 7 e um diretório de saída novo, externo ao repositório e à imagem de origem. Para incluir a correção 04-C.1, forneça a app-image que já contém o JAR corrigido. O montador copia o backend e os recursos dessa imagem, recria apenas o runtime Whisper e reaproveita o executável `whisper.exe` homologado. Para uma imagem de mídia sem esse executável, o montador compila o launcher existente com o compilador x64 do .NET Framework.
+Use PowerShell 7 e um diretório de saída novo, externo ao repositório e à imagem de origem. Forneça a [imagem de mídia](../media-distribution/README.md) com o backend da mesma revisão. O montador copia o backend e os recursos dessa imagem, recria apenas o runtime Whisper e reaproveita o executável `whisper.exe` homologado. Para uma imagem de mídia sem esse executável, o montador compila o launcher existente com o compilador x64 do .NET Framework.
+
+Na v1.57.0 o backend define `PYTHONIOENCODING=UTF-8` e `PYTHONUTF8=1` para o subprocesso. Como o Python isolado (`-I`) ignora essas variáveis, o `whisper-entry.py` também configura stdout e stderr em UTF-8. O JSON continua obrigatório mesmo com código de saída zero. A ausência do arquivo indica falha técnica e não comprova ausência de fala.
 
 ```powershell
 & ./tools/whisper-distribution/assemble.ps1 `
-    -MediaImage 'C:\cch-poc\04-c1\CreatorContentHub' `
+    -MediaImage 'C:\cch-poc\media-image\CreatorContentHub' `
     -Sources 'C:\cch-poc\whisper-sources' `
     -OutputRoot 'C:\cch-poc\astral-image'
 ```

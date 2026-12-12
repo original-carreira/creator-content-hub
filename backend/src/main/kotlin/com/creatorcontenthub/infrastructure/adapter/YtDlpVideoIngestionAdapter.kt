@@ -24,6 +24,11 @@ import java.io.InputStreamReader
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 
+private val downloadPercent = Regex("""^\[download]\s+(\d{1,3}(?:\.\d+)?)%""")
+
+internal fun measuredDownloadPercent(line: String): Double? =
+    downloadPercent.find(line)?.groupValues?.get(1)?.toDoubleOrNull()?.takeIf { it in 0.0..100.0 }
+
 class YtDlpVideoIngestionAdapter(
     private val configuredPath: String? = "C:\\tools\\yt-dlp\\yt-dlp.exe",
     private val outputDir: String,
@@ -52,6 +57,7 @@ class YtDlpVideoIngestionAdapter(
         val ytDlpCommand = resolveCommand()
 
         val outputLines = Collections.synchronizedList(mutableListOf<String>())
+        var downloadAttempt = 0
 
         RetryUtil.retry(
             maxAttempts = 3,
@@ -73,20 +79,22 @@ class YtDlpVideoIngestionAdapter(
             stage = "download",
             jobId = jobId
         ) {
+            if (++downloadAttempt > 1) {
+                runtimeEventBus.publish(RuntimeEvent(jobId, "stage_started", "PROCESSING", "CREATED"))
+            }
             cleanupPreviousArtifacts(videoDir, jobId)
             var process: Process? = null
             var readerThread: Thread? = null
 
             try {
 
-                process = ProcessBuilder(
-                    ytDlpCommand,
-                    "--extractor-args", "youtube:player_client=android",
+                val download = ytDlpCommand + listOf(
                     "--restrict-filenames",
                     "--no-playlist",
                     "-o", outputPathTemplate,
                     url
-                ).redirectErrorStream(true).start()
+                )
+                process = ProcessBuilder(download).redirectErrorStream(true).start()
 
                 val activeProcess = process ?: throw IllegalStateException("Process not initialized")
 
@@ -108,17 +116,16 @@ class YtDlpVideoIngestionAdapter(
                             while (reader.readLine().also { line = it } != null) {
                                 val currentLine = line ?: break
 
-                                val progressMatch = Regex("""(\d{1,3}\.\d+)%""")
-                                    .find(currentLine)
-
-                                val progress = progressMatch
-                                    ?.groupValues
-                                    ?.getOrNull(1)
-                                    ?.toDoubleOrNull()
+                                if (lastProgress >= 0 && currentLine.startsWith("[download] Destination:")) {
+                                    lastProgress = -1.0
+                                    runtimeEventBus.publish(RuntimeEvent(jobId, "stage_started", "PROCESSING", "CREATED"))
+                                }
+                                val progress = measuredDownloadPercent(currentLine)
 
                                 if (progress != null) {
 
-                                    if (progress - lastProgress >= 5.0) {
+                                    if (lastProgress < 0 || progress < lastProgress || progress - lastProgress >= 5.0 ||
+                                        (progress == 100.0 && lastProgress != progress)) {
 
                                         lastProgress = progress
 
@@ -340,7 +347,7 @@ class YtDlpVideoIngestionAdapter(
         // ---------------- TITLE RESOLUTION ----------------
         val resolutionStart = System.currentTimeMillis()
 
-        val jsonTitle = extractTitleUsingJson(url, jobId)
+        val jsonTitle = extractTitleUsingJson(ytDlpCommand, url, jobId)
 
         val oembedTitle = if (jsonTitle == null) {
             extractTitleUsingOEmbed(url, jobId)
@@ -371,14 +378,15 @@ class YtDlpVideoIngestionAdapter(
         )
     }
 
-    private fun resolveCommand(): String {
-        if (!configuredPath.isNullOrBlank()) {
-            val file = File(configuredPath)
-            if (file.exists()) return file.absolutePath
-
+    private fun resolveCommand(): List<String> {
+        val configured = configuredPath?.takeIf { it.isNotBlank() }?.let { File(it).absoluteFile }
+        if (configured != null && !configured.isFile) {
             logger.warn("Configured yt-dlp path not found: {}. Using system PATH.", configuredPath)
         }
-        return "yt-dlp"
+        val executable = configured?.takeIf { it.isFile }
+        val bundledNode = executable?.parentFile?.resolve("node.exe")?.takeIf { it.isFile }
+        val runtime = bundledNode?.let { "node:${it.absolutePath}" } ?: "node"
+        return listOf(executable?.path ?: "yt-dlp", "--no-js-runtimes", "--js-runtimes", runtime)
     }
 
     private fun cleanupPreviousArtifacts(directory: File, jobId: String) {
@@ -428,16 +436,15 @@ class YtDlpVideoIngestionAdapter(
 
     // NOVA FUNÇÃO — JSON
     private fun extractTitleUsingJson(
+        ytDlpCommand: List<String>,
         url: String,
         jobId: String
     ): String? {
 
-        val command = listOf(
-            "yt-dlp",
+        val command = ytDlpCommand + listOf(
             "--print-json",
             "--skip-download",
             "--no-playlist",
-            "--js-runtimes", "node",
             "--sleep-interval", "2",
             "--max-sleep-interval", "5",
             url

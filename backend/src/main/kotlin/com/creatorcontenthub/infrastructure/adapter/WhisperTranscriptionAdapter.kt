@@ -78,6 +78,11 @@ class WhisperTranscriptionAdapter(
 
             try {
                 process = ProcessBuilder(command)
+                    .apply {
+                        // Match the UTF-8 reader even when Windows redirects the CLI to a pipe.
+                        environment()["PYTHONIOENCODING"] = "UTF-8"
+                        environment()["PYTHONUTF8"] = "1"
+                    }
                     .redirectErrorStream(true)
                     .start()
 
@@ -89,15 +94,12 @@ class WhisperTranscriptionAdapter(
                     try {
                         BufferedReader(InputStreamReader(activeProcess.inputStream, Charsets.UTF_8)).use { reader ->
                             var line: String?
-                            var count = 0
 
                             while (reader.readLine().also { line = it } != null) {
                                 val currentLine = line ?: break
 
-                                if (count < MAX_OUTPUT_LINES) {
-                                    outputLines.add(currentLine)
-                                }
-                                count++
+                                if (outputLines.size >= MAX_OUTPUT_LINES) outputLines.removeAt(0)
+                                outputLines.add(currentLine)
                             }
                         }
                     } catch (e: Exception) {
@@ -196,31 +198,31 @@ class WhisperTranscriptionAdapter(
                     throw RuntimeException("Whisper failed (code=$exitCode): $error")
                 }
 
-                val expectedFile = outputDir.listFiles { _, name ->
-                    name.startsWith(audioFile.nameWithoutExtension) && name.endsWith(".txt")
-                }?.maxByOrNull { it.lastModified() }
-                    ?: throw RuntimeException("Transcription output file not found")
-
-                if (!expectedFile.exists() || expectedFile.length() == 0L) {
-                    throw RuntimeException("Transcription file is missing or empty")
+                val stem = audioFile.nameWithoutExtension
+                val jsonFile = File(outputDir, "$stem.json")
+                val txtFile = File(outputDir, "$stem.txt")
+                if (!jsonFile.isFile) {
+                    val detail = synchronized(outputLines) {
+                        outputLines.lastOrNull { it.contains("Skipping ") } ?: outputLines.lastOrNull { it.isNotBlank() }
+                    }
+                    throw IllegalStateException("Whisper exited successfully without ${jsonFile.name}: ${detail ?: "no diagnostic"}")
                 }
-
-                val text = expectedFile.readText(Charsets.UTF_8).trim()
-
-                val jsonFile = outputDir.listFiles { _, name ->
-                    name.startsWith(audioFile.nameWithoutExtension) &&
-                            name.endsWith(".json")
-                }?.maxByOrNull { it.lastModified() }
-                    ?: throw RuntimeException("Transcription json output file not found")
-
-                val jsonContent =
-                    jsonFile.readText(Charsets.UTF_8)
-
-                val transcript =
-                    whisperTranscriptParser.parse(jsonContent)
-
-                if (text.isBlank()) {
-                    throw RuntimeException("Transcription result is empty")
+                val transcript = whisperTranscriptParser.parse(jsonFile.readText(Charsets.UTF_8))
+                val txt = if (txtFile.isFile) txtFile.readText(Charsets.UTF_8).trim() else ""
+                val text = when {
+                    transcript.hasNoSpeech && txt.isEmpty() -> {
+                        logger.info("event=transcription_no_speech jobId={}", jobId)
+                        ""
+                    }
+                    transcript.text.isBlank() -> throw IllegalStateException("Whisper JSON and text are inconsistent")
+                    txt.isNotEmpty() -> txt
+                    transcript.segments.any { it.text.isNotBlank() } && transcript.segments.all {
+                        it.start.isFinite() && it.end.isFinite() && it.start >= 0 && it.end >= it.start
+                    } -> {
+                        logger.warn("event=transcription_text_from_json jobId={}", jobId)
+                        transcript.text
+                    }
+                    else -> throw IllegalStateException("Whisper produced no corroborated transcription text")
                 }
 
                 val totalDuration = System.currentTimeMillis() - start
@@ -261,17 +263,8 @@ class WhisperTranscriptionAdapter(
     }
 
     private fun cleanupPreviousTranscriptions(directory: File, audioStem: String) {
-        val outputExtensions = setOf("txt", "json", "srt", "vtt", "tsv")
-        directory.listFiles { _, name ->
-            val file = File(directory, name)
-            file.isFile && file.nameWithoutExtension.startsWith(audioStem) &&
-                file.extension.lowercase() in outputExtensions
-        }?.forEach {
-            try {
-                if (!it.delete()) logger.warn("Could not remove stale transcription output {}", it.name)
-            } catch (_: Exception) {
-                // ignore
-            }
+        for (extension in listOf("txt", "json", "srt", "vtt", "tsv")) {
+            java.nio.file.Files.deleteIfExists(File(directory, "$audioStem.$extension").toPath())
         }
     }
 }
