@@ -43,4 +43,4 @@ $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
 
 Abra `http://127.0.0.1:18081/index.html`. Para verificar a saúde integrada ao banco, consulte `http://127.0.0.1:18081/jobs?limit=1`. Encerre o backend com **Ctrl+C** no console do executável. Use o comando `Stop` da instância nativa para parar o banco. Feche o terminal dedicado ao terminar para descartar as variáveis com credenciais.
 
-A POC usa o console do launcher e o ciclo de vida existente do PostgreSQL. Empacotamento do instalador, dependências externas de mídia e supervisão dos processos ficam para incrementos próprios.
+A app-image isolada usa o console e requer PostgreSQL iniciado separadamente. Para a distribuição integrada da v1.57.0, siga a [montagem do launcher Windows](../application-launcher/README.md), que coordena a inicialização, a drenagem e o encerramento dos processos da sessão. A montagem não gera instalador.

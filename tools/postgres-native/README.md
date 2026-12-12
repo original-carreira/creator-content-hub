@@ -1,6 +1,8 @@
 # PostgreSQL nativo no Windows · prova de conceito
 
-A prova de conceito roda o PostgreSQL 15 como processo do usuário Windows. Usa apenas TCP em `127.0.0.1`, escolhe uma porta livre a cada partida e aceita apenas autenticação SCRAM. O banco do teste tem uma conta administrativa própria e uma conta sem superusuário que é dona do banco usado pelo Creator Content Hub.
+A prova de conceito roda o PostgreSQL 15 como processo do usuário Windows. Usa apenas TCP em `127.0.0.1` e aceita apenas autenticação SCRAM. O banco do teste tem uma conta administrativa própria e uma conta sem superusuário que é dona do banco usado pelo Creator Content Hub.
+
+As instruções abaixo descrevem a execução isolada. Na distribuição v1.57.0, o [launcher Windows](../application-launcher/README.md) usa o Windows PowerShell 5.1 para gerenciar a instância do perfil, verificar a disponibilidade da porta e coordenar o encerramento. Use uma instância separada para validação.
 
 ## Binários
 
@@ -46,4 +48,4 @@ O roteiro usa o backend do `HEAD` em uma cópia externa. Requer JDK 21, Gradle d
     -Gradle 'C:\caminho\gradle.bat'
 ```
 
-O roteiro consulta `GET /jobs`, verifica as dez migrations registradas pelo Flyway, insere um registro no banco descartável, para e reinicia o PostgreSQL, comprova a persistência e volta a consultar a API. Em seguida roda os 18 testes Gradle e os 5 testes JavaScript. As credenciais são disponibilizadas apenas aos processos da validação, e o roteiro encerra a instância no final. Dados, logs e relatórios permanecem no diretório de teste para inspeção.
+O roteiro consulta `GET /jobs`, verifica as dez migrations registradas pelo Flyway, insere um registro no banco descartável, para e reinicia o PostgreSQL, comprova a persistência e volta a consultar a API. Em seguida roda os testes Gradle e o arquivo JavaScript `frontendSecurity.test.cjs`. As credenciais são disponibilizadas apenas aos processos da validação, e o roteiro encerra a instância no final. Dados, logs e relatórios permanecem no diretório de teste para inspeção.

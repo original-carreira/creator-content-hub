@@ -395,7 +395,16 @@ fun Application.module() {
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     applicationScope.launch {
-        queueWorker.start()
+        val drain = System.getenv("CCH_LAUNCHER_DRAIN")?.let(::File)
+        if (drain == null) {
+            queueWorker.start()
+        } else {
+            File(drain.path + ".ready").createNewFile()
+            queueWorker.start { drain.exists() }
+            // The current item and its advisory lock have been released. Run JVM/Ktor shutdown hooks.
+            log.info("event=launcher_queue_drained")
+            kotlin.system.exitProcess(0)
+        }
     }
 
     applicationScope.launch {

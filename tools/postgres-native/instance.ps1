@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
@@ -9,12 +9,16 @@ param(
     [string]$PgRoot,
 
     [Parameter(Mandatory)]
-    [string]$InstanceRoot
+    [string]$InstanceRoot,
+    [string]$LogDirectory,
+    [ValidateRange(0,65535)][int]$PreferredPort = 0,
+    [switch]$AllowStoppedBinaryRelocation,
+    [switch]$RequireStopped
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-if (!$IsWindows) { throw 'Esta prova de conceito requer Windows.' }
+if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw 'Esta prova de conceito requer Windows.' }
 
 $pg = (Resolve-Path -LiteralPath $PgRoot).Path
 $root = [IO.Path]::GetFullPath($InstanceRoot)
@@ -25,6 +29,7 @@ if ($root.Equals($repo, $comparison) -or $root.StartsWith($repo + '\', $comparis
 }
 
 $data = Join-Path $root 'data'
+if (!$LogDirectory) { $LogDirectory = $root }
 $statePath = Join-Path $root 'instance.json'
 $pgVersion = Join-Path $data 'PG_VERSION'
 $postgres = Join-Path $pg 'bin/postgres.exe'
@@ -44,14 +49,18 @@ $user = 'cch_poc_app'
 $database = 'cch_native_poc'
 
 function New-Secret {
-    $bytes = [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
-    ConvertTo-SecureString ([Convert]::ToHexString($bytes)) -AsPlainText -Force
+    $bytes = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    ConvertTo-SecureString ([BitConverter]::ToString($bytes).Replace('-', '')) -AsPlainText -Force
 }
 
 function Write-State {
     $temp = "$statePath.new"
-    $state | ConvertTo-Json | Set-Content -LiteralPath $temp -Encoding utf8NoBOM
-    [IO.File]::Move($temp, $statePath, $true)
+    [IO.File]::WriteAllText($temp, ($state | ConvertTo-Json))
+    if ([IO.File]::Exists($statePath)) {
+        [IO.File]::Replace($temp, $statePath, [System.Management.Automation.Language.NullString]::Value)
+    } else { [IO.File]::Move($temp, $statePath) }
 }
 
 function Test-Running {
@@ -67,13 +76,49 @@ function Get-FreePort {
     } finally { $socket.Stop() }
 }
 
+# Managed bootstrap runs under Windows PowerShell 5.1. Publish the cluster only after
+# initdb succeeds; a terminated bootstrap never becomes the profile's active data.
+function Initialize-ManagedCluster([securestring]$secret) {
+    $id = [guid]::NewGuid().ToString('N')
+    $staging = Join-Path $root "bootstrap-$id"
+    $pipeName = "CreatorContentHub-init-$id"
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $pipe = [IO.Pipes.NamedPipeServerStream]::new($pipeName, 'Out', 1, 'Byte', 'Asynchronous,CurrentUserOnly')
+    } else {
+        $security = [IO.Pipes.PipeSecurity]::new()
+        $security.AddAccessRule([IO.Pipes.PipeAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'Allow'))
+        $pipe = [IO.Pipes.NamedPipeServerStream]::new($pipeName, 'Out', 1, 'Byte', 'Asynchronous', 0, 4096, $security)
+    }
+    try {
+        $waiting = $pipe.BeginWaitForConnection($null, $null)
+        [IO.Directory]::CreateDirectory($LogDirectory) | Out-Null
+        $started = Start-Process $initDb -ArgumentList @('-D', ('"{0}"' -f $staging), '-U', $admin,
+            "--pwfile=\\.\pipe\$pipeName", '--auth=scram-sha-256', '--encoding=UTF8', '--no-locale') `
+            -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $LogDirectory 'initdb.out.log') `
+            -RedirectStandardError (Join-Path $LogDirectory 'initdb.err.log')
+        $init = [Diagnostics.Process]::GetProcessById($started.Id)
+        $null = $init.Handle
+        $until = [DateTime]::UtcNow.AddSeconds(30)
+        while (!$waiting.AsyncWaitHandle.WaitOne(100)) {
+            if ($init.HasExited -or [DateTime]::UtcNow -ge $until) { throw 'initdb nao abriu o canal privado.' }
+        }
+        $pipe.EndWaitForConnection($waiting)
+        $writer = [IO.StreamWriter]::new($pipe, [Text.UTF8Encoding]::new($false))
+        try { $writer.WriteLine(([pscredential]::new($admin, $secret)).GetNetworkCredential().Password) }
+        finally { $writer.Dispose() }
+        $init.WaitForExit()
+        if ($init.ExitCode -ne 0) { throw 'Falha no bootstrap gerenciado. Consulte initdb.err.log.' }
+        [IO.Directory]::Move($staging, $data)
+    } finally { $pipe.Dispose() }
+}
+
 function Start-Postgres {
     # A detached Windows postgres.exe can retain the caller's output pipe.
     $process = Start-Process -FilePath $ctl -WindowStyle Hidden -PassThru `
-        -ArgumentList @('start', '-D', ('"{0}"' -f $data), '-l', ('"{0}"' -f (Join-Path $root 'postgres.log')),
+        -ArgumentList @('start', '-D', ('"{0}"' -f $data), '-l', ('"{0}"' -f (Join-Path $LogDirectory 'postgres.log')),
             '-o', ('"-h 127.0.0.1 -p {0}"' -f $state.port), '-w', '-t', '15') `
-        -RedirectStandardOutput (Join-Path $root 'pg_ctl.stdout.log') `
-        -RedirectStandardError (Join-Path $root 'pg_ctl.stderr.log')
+        -RedirectStandardOutput (Join-Path $LogDirectory 'pg_ctl.stdout.log') `
+        -RedirectStandardError (Join-Path $LogDirectory 'pg_ctl.stderr.log')
     $process.WaitForExit()
     return $process.ExitCode
 }
@@ -126,10 +171,16 @@ if (!(Test-Path -LiteralPath $statePath)) {
 $lock = [IO.File]::Open((Join-Path $root 'instance.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
     if (Test-Path -LiteralPath $statePath) {
-        $state = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json -AsHashtable
-        if ($state.format -ne 'cch-native-pg15-v1' -or !$root.Equals($state.root, $comparison) -or
-            !$pg.Equals($state.pgRoot, $comparison)) {
+        $state = Get-Content -Raw -Encoding UTF8 -LiteralPath $statePath | ConvertFrom-Json
+        if ($state.format -ne 'cch-native-pg15-v1' -or !$root.Equals($state.root, $comparison)) {
             throw 'Diretório ou binários não correspondem à instância inicializada.'
+        }
+        if (!$pg.Equals($state.pgRoot, $comparison)) {
+            if (!$AllowStoppedBinaryRelocation -or $Action -ne 'Start' -or (Test-Running)) {
+                throw 'O caminho dos binarios PostgreSQL mudou.'
+            }
+            $state.pgRoot = $pg
+            Write-State
         }
     } else {
         if ($Action -ne 'Start') { throw 'Instância ainda não inicializada.' }
@@ -169,7 +220,14 @@ try {
     }
 
     $adminPassword = ConvertTo-SecureString $state.admin
-    if (!(Test-Path -LiteralPath $pgVersion)) {
+    if ($RequireStopped -and (Test-Path -LiteralPath $pgVersion) -and (Test-Running)) {
+        throw 'O perfil ja possui um servidor PostgreSQL ativo. Inicio recusado.'
+    }
+    if ($RequireStopped -and !(Test-Path -LiteralPath $data)) {
+        Initialize-ManagedCluster $adminPassword
+    } elseif ($RequireStopped -and !(Test-Path -LiteralPath $pgVersion)) {
+        throw 'Diretorio de dados existente sem PG_VERSION. Conteudo preservado.'
+    } elseif (!(Test-Path -LiteralPath $pgVersion)) {
         $passwordFile = Join-Path $root 'init.pw'
         try {
             $adminCredential = [pscredential]::new($admin, $adminPassword)
@@ -184,8 +242,9 @@ try {
     $startedHere = $false
     try {
         if (!(Test-Running)) {
+            [IO.Directory]::CreateDirectory($LogDirectory) | Out-Null
             for ($attempt = 0; $attempt -lt 3; $attempt++) {
-                $state.port = Get-FreePort
+                $state.port = if ($attempt -eq 0 -and $PreferredPort) { $PreferredPort } else { Get-FreePort }
                 Write-State
                 $startExit = Start-Postgres
                 if (Test-Running) { $startedHere = $true; break }

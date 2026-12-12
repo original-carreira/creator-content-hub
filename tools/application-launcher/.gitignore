@@ -1,0 +1,6 @@
+!/assemble.ps1
+!/launch.ps1
+!/validate.ps1
+!/validate-lifecycle.ps1
+!/validate-session.ps1
+!/operational-ui-test.ps1
