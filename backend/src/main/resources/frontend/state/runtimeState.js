@@ -20,6 +20,9 @@ const runtimeStreamsByJob = new Map();
 
 const runtimeFallbackIntervals = new Map();
 
+// Order HTTP snapshots against SSE mutations without comparing client and server clocks.
+let runtimeRevision = 0;
+
 // ========================================
 // CONSTANTS
 // ========================================
@@ -41,13 +44,17 @@ function createCanonicalRuntimeState(jobId) {
         version: 0,
         status: null,
         stage: null,
-        progress: 0,
+        checkpoint: null,
+        phase: null,
+        startedAt: null,
+        finishedAt: null,
+        attemptFloor: null,
+        progress: null,
         timeline: [],
-        retryState: null,
-        workerState: null,
         isTerminal: false,
         lastUpdate: Date.now(),
-        lastEventId: null,
+        lastEventTime: null,
+        eventsAtLastTime: new Set(),
         hydrationVersion: 0
     };
 }
@@ -70,6 +77,57 @@ function isTerminalRuntime(runtimeState) {
 // ========================================
 // MUTATION ENGINE
 // ========================================
+
+function applyActivity(state, eventName, payload) {
+    if (eventName === "download_progress") {
+        if (payload.stage !== "DOWNLOADING" || !Number.isFinite(payload.progress) ||
+            payload.progress < 0 || payload.progress > 100 ||
+            (state.checkpoint && state.checkpoint !== "CREATED") ||
+            (state.phase && state.phase !== "QUEUED")) return false;
+        state.checkpoint = "CREATED";
+        state.stage = "DOWNLOADING";
+        state.phase = null;
+        state.progress = payload.progress;
+        return true;
+    }
+    state.stage = null;
+    state.progress = null;
+    state.phase = null;
+    switch (eventName) {
+        case "resume_started":
+        case "stage_started":
+            state.checkpoint = payload.stage || null;
+            if (eventName === "stage_started") {
+                state.stage = {
+                    CREATED: "DOWNLOADING", DOWNLOADED: "GENERATING_AUDIO", AUDIO_GENERATED: "TRANSCRIBING",
+                    TRANSCRIBED: "SUMMARIZING", SUMMARIZED: "FINALIZING"
+                }[payload.stage] || null;
+            }
+            break;
+        case "stage_changed":
+            state.checkpoint = payload.stage || null;
+            if (payload.stage === "COMPLETED" || TERMINAL_STATUSES.has(payload.status)) {
+                state.phase = "CONFIRMING";
+            } else if (payload.stage !== "CREATED") {
+                state.stage = state.checkpoint;
+            }
+            break;
+        case "job_failed":
+            state.phase = payload.status === "FAILED" ? "CONFIRMING" : "ATTEMPT_FAILED";
+            break;
+        case "retry_scheduled":
+            state.phase = "RETRY";
+            break;
+        case "orphan_recovered":
+            state.phase = "QUEUED";
+            break;
+        case "job_completed":
+        case "dlq_transition":
+            state.phase = "CONFIRMING";
+            break;
+    }
+    return true;
+}
 
 function applyRuntimeMutation(
     jobId,
@@ -119,67 +177,31 @@ function applyRuntimeMutation(
         return runtimeState;
     }
 
-// ========================================
-// STATUS
-// ========================================
-
-    if (payload.status) {
-
-        runtimeState.status =
-            payload.status;
+    if (source === "sse_primary") {
+        // A reconnect replays events. Distinct events can share the same millisecond.
+        const time = payload.timestamp;
+        if (Number.isFinite(time)) {
+            if (runtimeState.attemptFloor != null && time < runtimeState.attemptFloor) return null;
+            const key = JSON.stringify([eventName, payload.stage, payload.progress, payload.status]);
+            if (runtimeState.lastEventTime !== null && time < runtimeState.lastEventTime) return null;
+            if (time !== runtimeState.lastEventTime) runtimeState.eventsAtLastTime.clear();
+            if (runtimeState.eventsAtLastTime.has(key)) return null;
+            runtimeState.lastEventTime = time;
+            runtimeState.eventsAtLastTime.add(key);
+        }
     }
 
-// ========================================
-// TERMINAL LOCK
-// ========================================
-
-    if (
-        payload.status === "DONE" ||
-        payload.status === "FAILED" ||
-        payload.status === "CANCELED" ||
-        eventName === "job_completed" ||
-        eventName === "job_failed" ||
-        eventName === "dlq_transition"
-    ) {
-
+    if (source === "fallback" && TERMINAL_STATUSES.has(payload.status)) {
+        runtimeState.status = payload.status;
         runtimeState.isTerminal = true;
-
-        runtimeState.progress = 100;
-
-        console.log(
-            "[runtime_terminal_locked]",
-            {
-                jobId,
-                status: payload.status,
-                eventName
-            }
-        );
-    }
-
-// ========================================
-// STAGE
-// ========================================
-
-    if (payload.stage) {
-
-        runtimeState.stage =
-            payload.stage;
-    }
-
-// ========================================
-// MONOTONIC PROGRESS
-// ========================================
-
-    if (
-        typeof payload.progress ===
-        "number"
-    ) {
-
-        runtimeState.progress =
-            Math.max(
-                runtimeState.progress || 0,
-                payload.progress
-            );
+        runtimeState.stage = null;
+        runtimeState.phase = null;
+        runtimeState.progress = null;
+        runtimeState.startedAt = payload.startedAt ?? runtimeState.startedAt;
+        runtimeState.finishedAt = payload.finishedAt ?? null;
+    } else {
+        if (!applyActivity(runtimeState, eventName, payload)) return null;
+        if (payload.status === "PROCESSING" || !runtimeState.status) runtimeState.status = "PROCESSING";
     }
 
 // ========================================
@@ -204,6 +226,7 @@ function applyRuntimeMutation(
 // ========================================
 
     runtimeState.version++;
+    runtimeState.hydrationVersion = ++runtimeRevision;
 
     runtimeState.lastUpdate =
         Date.now();

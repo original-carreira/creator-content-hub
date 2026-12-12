@@ -85,7 +85,7 @@
             const job =
                 jobData.data;
 
-            const transcript = job.videoWithoutAudio
+            const transcript = job.videoWithoutAudio || job.withoutSpeech
                 ? { data: null }
                 : await loadTranscript(jobId);
 
@@ -170,7 +170,9 @@
                         <p>Pesquise na transcrição, selecione trechos e acesse os recursos disponíveis para este Job.</p>
                     </div>
 
-                    ${job.videoWithoutAudio
+                    ${job.withoutSpeech
+                        ? `<div class="workspace-empty-state" role="status">O áudio foi processado sem fala transcritível.</div>`
+                        : job.videoWithoutAudio
                         ? `<div class="workspace-empty-state" role="status">Este vídeo não contém faixa de áudio. Transcrição, busca no texto e exportações de texto não se aplicam.</div>`
                         : `<div class="workspace-toolbar-panel">
                                 ${window.WorkspaceToolbarRenderer.renderWorkspaceToolbar()}
@@ -181,9 +183,11 @@
                 <section id="workspace-summary" class="workspace-section workspace-summary-section" aria-labelledby="workspace-summary-title">
                     <div class="workspace-section-heading">
                         <h2 id="workspace-summary-title">Resumo</h2>
-                        <p>${job.videoWithoutAudio ? "Não aplicável a vídeos sem faixa de áudio." : "Síntese gerada a partir do conteúdo deste Job."}</p>
+                        <p>${job.withoutSpeech ? "Sem conteúdo verbal para resumir." : job.videoWithoutAudio ? "Não aplicável a vídeos sem faixa de áudio." : "Síntese gerada a partir do conteúdo deste Job."}</p>
                     </div>
-                    ${job.videoWithoutAudio
+                    ${job.withoutSpeech
+                        ? `<div class="workspace-empty-state" role="status">O áudio foi processado sem fala transcritível.</div>`
+                        : job.videoWithoutAudio
                         ? `<div class="workspace-empty-state" role="status">Resumo não gerado: este vídeo não contém faixa de áudio.</div>`
                         : renderSummaryWorkspace()}
                 </section>
@@ -198,7 +202,7 @@
             </main>
         `;
 
-        if (!job.videoWithoutAudio) {
+        if (!job.videoWithoutAudio && !job.withoutSpeech) {
             window.TranscriptRenderer
                 .renderTranscriptSegments(
 
@@ -236,7 +240,7 @@
             assets: workspaceStateApi.workspaceState.assets
         });
 
-        if (!job.videoWithoutAudio) {
+        if (!job.videoWithoutAudio && !job.withoutSpeech) {
             document.getElementById("summary").innerText = job.summary || "(vazio)";
         }
 

@@ -91,12 +91,12 @@ function orchestrateReconnect({
     const timer =
         scheduleReconnectTimer(
             delay,
-            () => executeReconnect(
-                reconnectState,
-                connect,
-                jobId,
-                shouldSkipReconnect
-            )
+            () => {
+                if (session.reconnectTimer !== timer || runtimeReconnectTimers.get(jobId) !== timer) return;
+                session.reconnectTimer = null;
+                runtimeReconnectTimers.delete(jobId);
+                executeReconnect(reconnectState, connect, jobId, shouldSkipReconnect);
+            }
         );
 
     registerReconnectTimer(

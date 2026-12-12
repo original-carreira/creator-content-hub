@@ -215,7 +215,8 @@ fun Application.module() {
         repository = jobSearchRepository,
         searchMetrics = searchMetrics
     )
-    val listJobsUseCase = ListJobsUseCase(jobQueryRepository)
+    val runtimeEventBus = RuntimeEventBus()
+    val listJobsUseCase = ListJobsUseCase(jobQueryRepository, runtimeEventBus)
 
     val getMediaNavigationContextUseCase =
         GetMediaNavigationContextUseCase(
@@ -268,7 +269,6 @@ fun Application.module() {
         "FFMPEG_AUDIO_GENERATION_TIMEOUT_SECONDS must be greater than zero"
     }
 
-    val runtimeEventBus = RuntimeEventBus()
 
     val videoIngestionAdapter = YtDlpVideoIngestionAdapter(
         configuredPath = ytDlpPath,
@@ -563,6 +563,7 @@ fun Application.configureRouting(
         searchRoutes(searchJobsUseCase)
         jobRoutes(
             repository = jobRepository,
+            runtimeEventBus = runtimeEventBus,
             assetRepository = assetRepository,
             exportMaterializedSelectionUseCase =
                 exportMaterializedSelectionUseCase,

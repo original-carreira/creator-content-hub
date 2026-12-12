@@ -49,17 +49,10 @@ function updateDownloadProgress(progress) {
         return;
     }
 
-    const normalized =
-        Math.max(
-            0,
-            Math.min(100, progress)
-        );
-
-    progressBar.style.width =
-        `${normalized}%`;
-
-    progressLabel.innerText =
-        `${normalized.toFixed(1)}%`;
+    const measured = Number.isFinite(progress);
+    progressLabel.closest(".detail-block").hidden = !measured;
+    progressBar.style.width = measured ? `${progress}%` : "0%";
+    progressLabel.innerText = measured ? `${progress.toFixed(1)}%` : "";
 }
 
 function appendRuntimeEvent(eventName,payload) {
@@ -122,25 +115,17 @@ function appendRuntimeEvent(eventName,payload) {
 
 function rerenderRuntimeProgress(runtimeState) {
 
-    if (
-        !runtimeState ||
-        typeof runtimeState.progress !==
-        "number"
-    ) {
-        return;
-    }
+    updateDownloadProgress(runtimeState?.progress);
+}
 
-    updateDownloadProgress(
-        runtimeState.progress
-    );
-
-    console.log(
-        "[RUNTIME UI] progress rerender",
-        {
-            progress:
-            runtimeState.progress
-        }
-    );
+function elapsedLabel(state, now = Date.now()) {
+    if (!Number.isFinite(state?.startedAt)) return "";
+    const end = TERMINAL_STATUSES.has(state.status) ? state.finishedAt : now;
+    if (!Number.isFinite(end) || end < state.startedAt) return "";
+    const seconds = Math.floor((end - state.startedAt) / 1000);
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor(seconds / 60) % 60;
+    return [hours, minutes, seconds % 60].map(value => String(value).padStart(2, "0")).join(":");
 }
 
 function rerenderRuntimeStage(runtimeState) {
@@ -161,8 +146,11 @@ function rerenderRuntimeStage(runtimeState) {
     const nextStage =
         getRuntimeStageLabel(
             runtimeState.stage,
-            runtimeState.status
+            runtimeState.status,
+            runtimeState.phase
         );
+    const elapsed = document.getElementById("runtime-elapsed");
+    if (elapsed) elapsed.textContent = elapsedLabel(runtimeState) || "—";
 
     // evita repaint desnecessário
     if (
@@ -379,6 +367,7 @@ function hydrateJobSummary(job){
 
 
 window.RuntimeRenderer = {
+    elapsedLabel,
     updateDownloadProgress,
     appendRuntimeEvent,
     rerenderRuntimeProgress,

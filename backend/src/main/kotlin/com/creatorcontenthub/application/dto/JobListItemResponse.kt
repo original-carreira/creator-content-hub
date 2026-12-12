@@ -14,13 +14,18 @@ data class JobListItemResponse(
 
     val title: String? = null,
     val thumbnailUrl: String? = null,
-    val snippet: String? = null
+    val snippet: String? = null,
+    val startedAt: Long? = null,
+    val stage: String? = null,
+    val runtime: JobProgress? = null
 ) {
     companion object {
         fun from(jobId: String, job: JobState): JobListItemResponse {
             return JobListItemResponse(
                 jobId = jobId,
                 status = job.status.name,
+                startedAt = job.startedAt,
+                stage = job.stage.name,
                 createdAt = job.createdAt,
                 finishedAt = job.finishedAt,
                 hasTranscription = !job.transcription.isNullOrBlank(),

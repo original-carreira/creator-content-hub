@@ -35,6 +35,9 @@ class PostgresJobQueryRepository(
             SELECT 
                 job_id,
                 status,
+                stage,
+                started_at,
+                progress.*,
                 created_at,
                 finished_at,
                 transcription,
@@ -42,6 +45,7 @@ class PostgresJobQueryRepository(
                 title,
                 thumbnail_url
             FROM jobs
+            $JOB_PROGRESS_JOIN
             WHERE 
                 (? IS NULL OR status = ?)
                 AND (? IS NULL OR created_at >= ?)
@@ -149,6 +153,9 @@ class PostgresJobQueryRepository(
     private fun mapRow(rs: ResultSet): JobListItemView {
         return JobListItemView(
             jobId = rs.getString("job_id"),
+            stage = rs.getString("stage") ?: "UNKNOWN",
+            startedAt = rs.getLong("started_at"),
+            runtime = rs.jobProgress(),
             status = runCatching {
                 JobStatus.valueOf(rs.getString("status"))
             }.getOrElse {

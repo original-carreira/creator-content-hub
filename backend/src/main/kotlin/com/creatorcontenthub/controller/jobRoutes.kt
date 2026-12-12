@@ -19,6 +19,7 @@ import com.creatorcontenthub.application.usecase.VideoClipExportProcessingExcept
 import com.creatorcontenthub.application.usecase.VideoClipOutsideSourceException
 import com.creatorcontenthub.application.port.AssetRepository
 import com.creatorcontenthub.application.port.JobRepository
+import com.creatorcontenthub.infrastructure.runtime.RuntimeEventBus
 import com.creatorcontenthub.domain.model.AssetType
 import com.creatorcontenthub.domain.model.JobSource
 import com.creatorcontenthub.infrastructure.files.FilenameSanitizer
@@ -47,6 +48,7 @@ import org.slf4j.LoggerFactory
 
 fun Route.jobRoutes(
     repository: JobRepository,
+    runtimeEventBus: RuntimeEventBus,
     assetRepository: AssetRepository,
     exportMaterializedSelectionUseCase: ExportMaterializedSelectionUseCase,
     browserPlaybackCompatibilityAdapter: BrowserPlaybackCompatibilityAdapter
@@ -63,16 +65,21 @@ fun Route.jobRoutes(
             return@get
         }
 
-        val job = repository.findById(jobId)
+        val snapshot = repository.findWithProgress(jobId)
 
-        if (job == null) {
+        if (snapshot == null) {
             call.respondError(HttpStatusCode.NotFound, "Job not found")
             return@get
         }
 
+        val (job, queue) = snapshot
         val jobAssets = assetRepository.findByJobId(jobId)
 
         val response = JobResponse(
+            id = jobId,
+            stage = job.stage.name,
+            runtime = runtimeEventBus.progress(jobId, job.stage.name, queue),
+            withoutSpeech = job.completedWithoutSpeech,
             status = job.status.name,
             createdAt = job.createdAt,
             startedAt = job.startedAt,
@@ -89,11 +96,7 @@ fun Route.jobRoutes(
                 } else {
                     !job.videoPath.isNullOrBlank()
                 },
-            videoWithoutAudio = job.source == JobSource.LOCAL &&
-                job.status == com.creatorcontenthub.domain.model.JobStatus.DONE &&
-                job.stage == com.creatorcontenthub.domain.model.JobStage.COMPLETED &&
-                jobAssets.any { it.assetType == AssetType.VIDEO } &&
-                job.audioPath.isNullOrBlank()
+            videoWithoutAudio = job.completedWithoutAudio && jobAssets.any { it.assetType == AssetType.VIDEO }
         )
 
         call.respondSuccess(response)

@@ -1,6 +1,7 @@
 package com.creatorcontenthub.application.query
 
 import com.creatorcontenthub.domain.model.JobStatus
+import com.creatorcontenthub.application.dto.JobProgress
 
 data class JobListItemView(
     val jobId: String,
@@ -12,5 +13,8 @@ data class JobListItemView(
 
     val title: String?,
     val thumbnailUrl: String?,
-    val summary: String?
+    val summary: String?,
+    val startedAt: Long,
+    val stage: String,
+    val runtime: JobProgress?
 )

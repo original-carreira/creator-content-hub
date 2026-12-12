@@ -87,6 +87,8 @@ function validateSubsystemBootstrap() {
 let activeJobId = null;
 let activeDetailsJobId = null;
 let activeRuntimeStream = null;
+let pageSuspended = false;
+let pendingRecoveryJobId = null;
 let activeLocalUploadController = null;
 let jobsRefreshTimeout = null;
 let pollingActive = true;
@@ -157,6 +159,7 @@ function cleanupRuntimeConnection(jobId) {
 }
 
 function switchActiveRuntimeStream(jobId, handlers) {
+    if (pageSuspended) return;
     const previousJobId = activeJobId;
     const session = getRuntimeSession(jobId);
     if (jobId === previousJobId && activeRuntimeStream && session &&
@@ -178,17 +181,30 @@ function switchActiveRuntimeStream(jobId, handlers) {
     return activeRuntimeStream;
 }
 
-function closeActiveRuntimeStream() {
+function closeActiveRuntimeStream(preserveRecovery = false) {
     const jobId = activeJobId;
     if (!jobId) return;
 
+    clearUnconfirmedStage(jobId);
     runtimeStreamsByJob.delete(jobId);
     activeRuntimeStream?.close();
     activeRuntimeStream = null;
     activeJobId = null;
-    if (localStorage.getItem("activeRuntimeJobId") === jobId) {
+    if (!preserveRecovery && localStorage.getItem("activeRuntimeJobId") === jobId) {
         localStorage.removeItem("activeRuntimeJobId");
     }
+}
+
+function clearUnconfirmedStage(jobId) {
+    const state = runtimeStateStore.get(jobId);
+    if (!state || state.isTerminal || (state.stage == null && state.progress == null && !state.phase)) return;
+    if (state.phase === "QUEUED" || state.phase === "RETRY") return;
+    state.stage = null;
+    state.phase = null;
+    state.progress = null;
+    state.version++;
+    state.hydrationVersion = ++runtimeRevision;
+    renderJobRuntime(jobId, state);
 }
 
 function clearLegacyRuntimeTimelineVisuals() {
@@ -208,7 +224,7 @@ function clearLegacyRuntimeTimelineVisuals() {
 
 function resetLegacyRuntimeProgressVisuals() {
 
-    runtimeRenderer.updateDownloadProgress(0);
+    runtimeRenderer.updateDownloadProgress(null);
 }
 
 // ========================================
@@ -222,7 +238,7 @@ function orchestrateRuntimePanelRerender(jobId) {
     }
 
     // ownership hardening
-    if (jobId !== activeJobId) {
+    if (jobId !== activeDetailsJobId) {
 
         console.log(
             "[RUNTIME UI] rerender skipped inactive job",
@@ -300,238 +316,89 @@ function restoreRuntimeVisualState(runtimeState) {
 }
 
 function connectJobRuntimeStream(jobId, handlers = {}) {
+    if (!jobId) return;
 
-    console.log(
-        "[SSE CONNECT ATTEMPT]",
-        {
-            jobId,
-            existingConnection:
-                runtimeConnections.has(jobId),
-            activeJobId,
-            existingStream:
-                runtimeStreamsByJob.has(jobId)
-        }
-    );
-
-    if (!jobId) {
-        return;
-    }
-
-    const session =
-        window.RuntimeSessionManager.createRuntimeSession(jobId);
-
-    const reconnectState =
-        session.reconnectState;
-
+    const session = window.RuntimeSessionManager.createRuntimeSession(jobId);
+    const reconnectState = session.reconnectState;
+    const generation = session.generation;
     if (!runtimeStateStore.has(jobId)) {
-        runtimeStateStore.set(
-            jobId,
-            createCanonicalRuntimeState(jobId)
-        );
-        console.log(
-            "[RUNTIME] canonical bootstrap initialized",
-            { jobId }
-        );
+        runtimeStateStore.set(jobId, createCanonicalRuntimeState(jobId));
     }
-
     session.handlers = handlers;
     runtimeListeners.set(jobId, handlers);
 
+    function ownsSession() {
+        return !pageSuspended && activeJobId === jobId && getRuntimeSession(jobId) === session &&
+            session.generation === generation && !shouldSkipReconnect(reconnectState);
+    }
+
+    function detachTransport() {
+        const source = session.eventSource;
+        session.eventSource = null;
+        if (source) {
+            source.onopen = null;
+            source.onerror = null;
+            source.close();
+        }
+        if (runtimeConnections.get(jobId) === source) runtimeConnections.delete(jobId);
+        runtimeConnectionLocks.delete(jobId);
+        clearReconnectTimer(session);
+        session.reconnectTimer = null;
+        runtimeReconnectTimers.delete(jobId);
+    }
+
+    // A terminal signal ends transport, not the existing HTTP confirmation cycle.
+    session.awaitConfirmation = () => {
+        if (!ownsSession() || session.awaitingConfirmation) return;
+        session.awaitingConfirmation = true;
+        detachTransport();
+    };
+
+    session.restoreTransport = () => {
+        if (!ownsSession() || session.eventSource || session.reconnectTimer != null) return;
+        if (!session.awaitingConfirmation && reconnectState.attempts <= MAX_RUNTIME_RECONNECT_ATTEMPTS) return;
+        session.awaitingConfirmation = false;
+        reconnectState.attempts = 0;
+        connect();
+    };
+
     function connect() {
-
-        const connectionGeneration =
-            session.generation;
-
-        session.activeConnectionGeneration =
-            connectionGeneration;
-
-        console.log(
-            "[RUNTIME OWNERSHIP SNAPSHOT]",
-            {
-                jobId,
-
-                activeJobId,
-
-                hasRuntimeConnection:
-                    runtimeConnections.has(jobId),
-
-                hasRuntimeStream:
-                    runtimeStreamsByJob.has(jobId),
-
-                hasSession:
-                    runtimeSessions.has(jobId),
-
-                sessionGeneration:
-                session?.generation,
-
-                hasEventSource:
-                    !!session?.eventSource,
-
-                eventSourceReadyState:
-                session?.eventSource?.readyState,
-
-                reconnectAttempts:
-                session?.reconnectState?.attempts,
-
-                terminallyClosed:
-                session?.reconnectState?.terminallyClosed
-            }
-        );
-
-        if (
-            session.generation !==
-            connectionGeneration
-        ) {
-
-            console.log(
-                "[SSE CONNECT ABORTED] stale generation",
-                {
-                    jobId,
-                    expectedGeneration:
-                    connectionGeneration,
-                    currentGeneration:
-                    session.generation,
-                    ownerId:
-                    session.ownerId
-                }
-            );
-
-            return;
-        }
-
-        if (reconnectState.closedManually) {
-            return;
-        }
-
-        if (
-            runtimeConnectionLocks.get(jobId)
-        ) {
-
-            console.log(
-                "[SSE CONNECT BLOCKED] connection lock active",
-                jobId
-            );
-
-            return;
-        }
-
-        const reusableConnection =
-            ensureRuntimeConnection(jobId);
-
-        if (reusableConnection) {
-
-            console.log(
-                "[RUNTIME CONNECTION] transport reused",
-                { jobId }
-            );
-
-            runtimeConnections.set(
-                jobId,
-                reusableConnection
-            );
-
-            return;
-        }
-
-        if (
-            runtimeConnections.has(jobId)
-        ) {
-
-            console.log(
-                "[SSE CONNECT BLOCKED] already connected",
-                jobId
-            );
-
-            return;
-        }
-
-        runtimeConnectionLocks.set(
-            jobId,
-            true
-        );
-
-        const eventSource =
-            new EventSource(`/jobs/${encodeURIComponent(jobId)}/events`);
-
-        session.eventSource =
-            eventSource;
-
-        session.handlers = runtimeListeners.get(jobId);
-
+        if (!ownsSession() || session.awaitingConfirmation || runtimeStateStore.get(jobId)?.isTerminal) return;
+        if (runtimeConnectionLocks.has(jobId) || ensureRuntimeConnection(jobId)) return;
+        session.activeConnectionGeneration = generation;
+        const eventSource = new EventSource(`/jobs/${encodeURIComponent(jobId)}/events?live=true`);
+        runtimeConnectionLocks.set(jobId, true);
+        session.eventSource = eventSource;
         runtimeConnections.set(jobId, eventSource);
 
         eventSource.onopen = () => {
-
+            if (!ownsSession() || session.eventSource !== eventSource) return;
             reconnectState.attempts = 0;
-
-            console.log(
-                "[SSE] connected:",
-                jobId
-            );
-
-            runtimeConnectionLocks.delete(
-                jobId
-            );
+            runtimeConnectionLocks.delete(jobId);
         };
 
         eventSource.onerror = () => {
-            if (session.eventSource !== eventSource) return;
-            runtimeConnectionLocks.delete(jobId);
-
-            console.warn(
-                "[SSE] disconnected:",
-                jobId
-            );
-
-            eventSource.close();
-
-            runtimeConnections.delete(jobId);
-
-            if (session) {
-
-                session.eventSource = null;
-            }
-
-            if (
-                shouldSkipReconnect(
-                    reconnectState
-                )
-            ) {
-
-                if (
-                    reconnectState.terminallyClosed
-                ) {
-
-                    console.log(
-                        "[SSE] reconnect skipped (terminal stream):",
-                        jobId
-                    );
-                }
-
+            if (!ownsSession() || session.eventSource !== eventSource) return;
+            const state = runtimeStateStore.get(jobId);
+            if (state?.isTerminal || state?.phase === "CONFIRMING") {
+                session.awaitConfirmation();
                 return;
             }
-
+            // Disable EventSource's automatic retry before scheduling our single backoff.
+            detachTransport();
+            clearUnconfirmedStage(jobId);
             orchestrateReconnect({
                 reconnectState,
-                maxReconnectAttempts:
-                MAX_RUNTIME_RECONNECT_ATTEMPTS,
-                baseReconnectDelay:
-                BASE_RECONNECT_DELAY,
-                session,
-                jobId,
-                runtimeReconnectTimers,
-                shouldAbortReconnect,
-                calculateReconnectDelay,
-                clearReconnectTimer,
-                scheduleReconnectTimer,
-                registerReconnectTimer,
-                executeReconnect,
-                connect,
-                shouldSkipReconnect
+                maxReconnectAttempts: MAX_RUNTIME_RECONNECT_ATTEMPTS,
+                baseReconnectDelay: BASE_RECONNECT_DELAY,
+                session, jobId, runtimeReconnectTimers, shouldAbortReconnect,
+                calculateReconnectDelay, clearReconnectTimer, scheduleReconnectTimer,
+                registerReconnectTimer, executeReconnect, connect, shouldSkipReconnect
             });
         };
 
         [
+            "resume_started",
             "stage_changed",
             "stage_started",
             "download_progress",
@@ -549,7 +416,7 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
                 (event) => {
 
                     try {
-                        if (activeJobId !== jobId || session.eventSource !== eventSource) return;
+                        if (!ownsSession() || session.eventSource !== eventSource) return;
 
                         console.log(
                             "[SSE RAW EVENT]",
@@ -586,21 +453,12 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
                             return;
                         }
 
-                        // stream_completed pode chegar vazio
-                        if (
-                            eventName === "stream_completed"
-                        ) {
-
-                            console.log(
-                                "[SSE STREAM COMPLETED]",
-                                jobId
-                            );
-
-                            finishJobMonitoring(jobId);
-
+                        // Transport closure alone does not confirm the persisted outcome.
+                        if (eventName === "stream_completed") {
+                            const phase = runtimeStateStore.get(jobId)?.phase;
+                            if (phase !== "ATTEMPT_FAILED" && phase !== "RETRY") session.awaitConfirmation();
                             return;
                         }
-
                         // sanity check
                         if (
                             !raw.startsWith("{")
@@ -616,15 +474,6 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
 
                         const payload = JSON.parse(raw);
                         if (payload?.jobId !== jobId) return;
-                        if (!payload.status) {
-                            const terminalStatus = {
-                                job_completed: "DONE",
-                                job_failed: "FAILED",
-                                dlq_transition: "FAILED"
-                            }[eventName];
-                            if (terminalStatus) payload.status = terminalStatus;
-                        }
-
                         const runtimeState =
                             runtimeStateStore.get(jobId);
 
@@ -658,6 +507,7 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
                             payload
                         );
 
+                        if (!updatedRuntimeState) return;
                         renderJobRuntime(jobId, updatedRuntimeState);
                         const listener = runtimeListeners.get(jobId);
 
@@ -671,7 +521,6 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
                                 payload
                             );
                         }
-                        if (updatedRuntimeState?.isTerminal) finishJobMonitoring(jobId);
 
                     } catch (err) {
 
@@ -696,10 +545,7 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
         async () => {
 
             // stream encerrado
-            if (
-                reconnectState.closedManually ||
-                reconnectState.terminallyClosed
-            ) {
+            if (!ownsSession()) {
 
                 clearInterval(fallbackSyncInterval);
                 return;
@@ -707,53 +553,7 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
 
             try {
 
-                const version = runtimeStateStore.get(jobId)?.version;
-                const data = await fetchJobDetails(jobId);
-
-                if (!data?.data) {
-                    return;
-                }
-
-                const job = data.data;
-
-                if (
-                    getRuntimeSession(jobId) !== session ||
-                    !isActiveRuntimeJob(
-                        job.id,
-                        activeJobId
-                    )
-                ) {
-
-                    console.log(
-                        "[FALLBACK IGNORE] inactive job",
-                        job.id,
-                        activeJobId
-                    );
-
-                    return;
-                }
-
-                if (activeDetailsJobId === jobId) {
-                    runtimeRenderer.hydrateJobSummary(job);
-                }
-                const state = runtimeStateStore.get(jobId);
-                if (!state || state.isTerminal) return;
-
-                if (isFinishedJob(job.status)) {
-                    const terminal = runtimeStateApi.applyRuntimeMutation(
-                        jobId, "stage_changed",
-                        { jobId, status: job.status, stage: job.stage }, "fallback"
-                    );
-                    renderJobRuntime(jobId, terminal);
-                    runtimeListeners.get(jobId)?.onEvent?.("stage_changed", job);
-                    finishJobMonitoring(jobId);
-                    return;
-                }
-                if (job.status === "PROCESSING" && state.version === version &&
-                    (version === 0 || session.eventSource?.readyState !== EventSource.OPEN)) {
-                    hydrateJobRuntime(state, job);
-                    renderJobRuntime(jobId, state);
-                }
+                await syncMonitoredJob(jobId, session);
 
             } catch (err) {
 
@@ -774,7 +574,7 @@ function connectJobRuntimeStream(jobId, handlers = {}) {
 
     return {
         close() {
-
+            if (getRuntimeSession(jobId) !== session) return;
             reconnectState.closedManually = true;
 
             clearInterval(
@@ -813,10 +613,11 @@ async function search() {
     status.textContent = "Buscando...";
 
     try {
+        const revision = ++runtimeRevision;
         const response = await searchJobs(query);
         if (requestId !== resultsRequestId) return;
         const items = response?.data?.items || [];
-        renderResults(items);
+        renderResults(items, revision);
         status.textContent = items.length ? "" : "Nenhum resultado encontrado";
     } catch (error) {
         if (requestId !== resultsRequestId) return;
@@ -906,7 +707,10 @@ function resetUI() {
     if (resultsEl) resultsEl.innerHTML = "";
     if (detailsEl) detailsEl.innerHTML = "";
     if (statusEl) statusEl.innerText = "";
-    if (ingestStatusEl) ingestStatusEl.innerText = "";
+    if (ingestStatusEl) {
+        delete ingestStatusEl.dataset.jobId;
+        ingestStatusEl.innerText = "";
+    }
 
 }
 
@@ -937,6 +741,7 @@ function clearUrlInput() {
 
     // opcional: limpar mensagem de ingest (sem afetar estado global)
     if (ingestStatus) {
+        delete ingestStatus.dataset.jobId;
         ingestStatus.innerText = "";
     }
 }
@@ -947,7 +752,7 @@ function showSelectedMediaFile(input) {
     if (nameEl) nameEl.textContent = name;
 }
 
-function getStatusLabel(status) {
+function getStatusLabel(status, phase = null) {
     if (!status) return "—";
 
     const normalized = status.toString().trim().toUpperCase();
@@ -956,7 +761,13 @@ function getStatusLabel(status) {
         case "DONE":
             return "✔ Concluído";
         case "PROCESSING":
+            if (phase === "QUEUED") return "Na fila";
+            if (phase === "RETRY") return "Aguardando nova tentativa";
+            if (phase === "ATTEMPT_FAILED") return "Tentativa interrompida";
+            if (phase === "CONFIRMING") return "Confirmando resultado";
             return "⏳ Processando";
+        case "CANCELED":
+            return "⛔ Cancelado";
         case "FAILED":
             return "❌ Falhou";
         default:
@@ -966,20 +777,26 @@ function getStatusLabel(status) {
 
 function getRuntimeStageLabel(
     stage,
-    status = null
+    status = null,
+    phase = null
 ) {
 
-    if (!stage && status === "DONE") {
+    if (status === "DONE") {
         return "✔ Processamento concluído";
     }
 
-    if (!stage && status === "FAILED") {
+    if (status === "FAILED") {
         return "❌ Falha no processamento";
     }
 
-    if (!stage && status === "CANCELED") {
+    if (status === "CANCELED") {
         return "⛔ Processamento cancelado";
     }
+
+    if (phase === "QUEUED") return "Aguardando processamento";
+    if (phase === "RETRY") return "Falha recuperável · aguardando nova tentativa";
+    if (phase === "ATTEMPT_FAILED") return "Tentativa falhou · aguardando decisão da fila";
+    if (phase === "CONFIRMING") return "Confirmando resultado";
 
     switch (
         String(stage || "")
@@ -987,12 +804,17 @@ function getRuntimeStageLabel(
             .toUpperCase()
         ) {
 
-        case "CREATED":
-            return "⏳ Inicializando processamento";
-
         case "DOWNLOADED":
             return "⬇ Download concluído";
 
+        case "DOWNLOADING":
+            return "Baixando mídia";
+        case "GENERATING_AUDIO":
+            return "Preparando áudio";
+        case "AUDIO_GENERATED":
+            return "Áudio preparado";
+        case "FINALIZING":
+            return "Finalizando processamento";
         case "TRANSCRIBING":
             return "🎧 Transcrevendo áudio";
 
@@ -1005,15 +827,12 @@ function getRuntimeStageLabel(
         case "SUMMARIZED":
             return "✔ Resumo concluído";
 
-        case "COMPLETED":
-            return "✔ Processamento concluído";
-
         default:
-            return stage || "Processando...";
+            return "Etapa ainda não confirmada";
     }
 }
 
-function renderResults(items) {
+function renderResults(items, revision = ++runtimeRevision) {
     const results = document.getElementById("results");
     const remaining = new Map(Array.from(results.children, card => [card.dataset.jobId, card]));
 
@@ -1021,7 +840,7 @@ function renderResults(items) {
         const jobId = String(item.jobId);
         const card = remaining.get(jobId) || createJobCard(jobId);
         remaining.delete(jobId);
-        updateJobCard(card, item);
+        updateJobCard(card, item, revision);
         const current = results.children[index];
         if (current !== card) results.insertBefore(card, current || null);
     });
@@ -1045,6 +864,7 @@ function createJobCard(jobId) {
                 <div class="result-meta">
                     <span class="meta-status"></span>
                     <span class="meta-date"></span>
+                    <span data-runtime-elapsed hidden></span>
                     <span class="meta-score" hidden></span>
                     <a class="result-open-label" target="_blank" rel="noopener noreferrer">Abrir Workspace →</a>
                 </div>
@@ -1087,9 +907,12 @@ function createJobCard(jobId) {
     return card;
 }
 
-function updateJobCard(card, item) {
+function updateJobCard(card, item, revision = ++runtimeRevision) {
     const jobId = card.dataset.jobId;
     const title = item.title || "(sem título)";
+    const state = hydrateJobRuntime(jobId, item, revision);
+    if (state?.isTerminal) getRuntimeSession(jobId)?.awaitConfirmation();
+    else if (state?.status === "PROCESSING") getRuntimeSession(jobId)?.restoreTransport();
     card.dataset.listedStatus = item.status;
     card.style.background = jobId === activeDetailsJobId ? "#e3f2fd" : "";
     card.querySelector(".select-item").setAttribute("aria-label", `Selecionar Job ${title}`);
@@ -1117,12 +940,14 @@ function updateJobCard(card, item) {
     score.hidden = !Number.isFinite(item.finalScore);
     score.textContent = score.hidden ? "" : `Score: ${item.finalScore.toFixed(2)}`;
     updateJobRuntimeCard(jobId, card);
+    if (state && activeDetailsJobId === jobId) renderJobRuntime(jobId, state);
+    else if (state) renderSubmissionStatus(jobId, state);
 }
 
 function openJobDetails(jobId) {
     const card = findJobCard(jobId);
-    if (card?.dataset.listedStatus === "PROCESSING" && !runtimeStateStore.get(jobId)?.isTerminal) {
-        monitorJobRuntime(jobId);
+    if (card?.dataset.jobStatus === "PROCESSING") {
+        switchActiveRuntimeStream(jobId);
     }
     document.querySelectorAll(".result-item").forEach(item => {
         item.style.background = item.dataset.jobId === jobId ? "#e3f2fd" : "";
@@ -1139,10 +964,29 @@ function isFinishedJob(status) {
     return status === "DONE" || status === "FAILED" || status === "CANCELED";
 }
 
-function hydrateJobRuntime(state, job) {
+function hydrateJobRuntime(jobId, job, revision) {
+    let state = runtimeStateStore.get(jobId);
+    if (state && state.hydrationVersion > revision) {
+        // A newer live event owns the operation, but does not carry the Job start time.
+        state.startedAt ??= job.startedAt ?? null;
+        return null;
+    }
+    if (job.status !== "PROCESSING" && !isFinishedJob(job.status)) return null;
+    if (!state || (state.isTerminal && job.status === "PROCESSING")) {
+        state = createCanonicalRuntimeState(jobId);
+        runtimeStateStore.set(jobId, state);
+    }
+    state.hydrationVersion = revision;
     state.status = job.status;
-    if (job.stage) state.stage = job.stage;
-    else runtimeHydration.hydrateProcessingStageState(state, job);
+    state.startedAt = job.startedAt ?? state.startedAt;
+    state.finishedAt = job.finishedAt ?? state.finishedAt;
+    if (isFinishedJob(job.status)) {
+        state.isTerminal = true;
+        state.stage = state.phase = state.progress = null;
+    } else {
+        runtimeHydration.hydrateProcessingStageState(state, job);
+    }
+    return state;
 }
 
 function updateJobRuntimeCard(jobId, card = findJobCard(jobId)) {
@@ -1150,21 +994,24 @@ function updateJobRuntimeCard(jobId, card = findJobCard(jobId)) {
 
     const state = runtimeStateStore.get(jobId);
     const listedStatus = card.dataset.listedStatus;
-    const status = listedStatus === "PROCESSING" ? state?.status || listedStatus : listedStatus;
+    const status = state?.status || listedStatus;
     const processing = status === "PROCESSING" && !state?.isTerminal;
     card.dataset.jobStatus = status;
-    card.querySelector(".meta-status").textContent = getStatusLabel(status);
+    card.querySelector(".meta-status").textContent = getStatusLabel(status, state?.phase);
+    const elapsed = runtimeRenderer.elapsedLabel(state);
+    const elapsedEl = card.querySelector("[data-runtime-elapsed]");
+    elapsedEl.hidden = !elapsed;
+    elapsedEl.textContent = elapsed ? `Desde o início: ${elapsed}` : "";
 
     const runtime = card.querySelector(".job-runtime");
     runtime.style.display = processing ? "" : "none";
-    if (processing) {
-        const stage = state?.stage ? getRuntimeStageLabel(state.stage, status) : "aguardando atualização";
-        const progress = Math.max(0, Math.min(100, state?.progress || 0));
-        runtime.querySelector("[data-runtime-stage]").textContent = `Etapa: ${stage}`;
-        runtime.querySelector(".job-runtime-progress").hidden = !progress;
-        runtime.querySelector("progress").value = progress;
-        runtime.querySelector("[data-runtime-progress-label]").textContent = `${progress.toFixed(1)}%`;
-    }
+    const progress = processing ? state?.progress : null;
+    const measured = Number.isFinite(progress);
+    runtime.querySelector("[data-runtime-stage]").textContent = processing
+        ? `Etapa: ${getRuntimeStageLabel(state?.stage, status, state?.phase)}` : "";
+    runtime.querySelector(".job-runtime-progress").hidden = !measured;
+    runtime.querySelector("progress").value = measured ? progress : 0;
+    runtime.querySelector("[data-runtime-progress-label]").textContent = measured ? `Download: ${progress.toFixed(1)}%` : "";
 
     const monitor = card.querySelector("[data-monitor-job]");
     monitor.hidden = !processing;
@@ -1172,11 +1019,28 @@ function updateJobRuntimeCard(jobId, card = findJobCard(jobId)) {
     card.querySelector("[data-cancel-job]").hidden = !processing;
 }
 
+function renderSubmissionStatus(jobId, state) {
+    const banner = document.getElementById("ingestStatus");
+    if (!state || banner?.dataset.jobId !== jobId) return;
+    const activity = getRuntimeStageLabel(state.stage, state.status, state.phase);
+    let label = activity;
+    if (!state.isTerminal) {
+        label = `${banner.dataset.action} · ${activity}`;
+    } else if (state.status === "FAILED" && banner.dataset.resumeAvailable === "true") {
+        label = "Job com falha · envie a URL novamente para retomar a partir da última etapa salva";
+    } else if (banner.dataset.action === "Job existente") {
+        label = state.status === "DONE" ? "Job já concluído · resultado reutilizado"
+            : `${activity} · nenhuma nova execução iniciada`;
+    }
+    banner.textContent = `${label} · ${jobId}`;
+}
+
 function renderJobRuntime(jobId, state) {
     updateJobRuntimeCard(jobId);
+    renderSubmissionStatus(jobId, state);
     if (state && activeDetailsJobId === jobId) {
         const status = document.querySelector("#details [data-job-status]");
-        if (status && state.status) status.textContent = getStatusLabel(state.status);
+        if (status && state.status) status.textContent = getStatusLabel(state.status, state.phase);
         orchestrateRuntimePanelRerender(jobId);
     }
 }
@@ -1187,25 +1051,46 @@ function finishJobMonitoring(jobId) {
     return refreshJobResults();
 }
 
-async function monitorJobRuntime(jobId) {
-    const stream = switchActiveRuntimeStream(jobId);
+async function syncMonitoredJob(jobId, session) {
+    const state = runtimeStateStore.get(jobId);
+    if (!state || !session || session.syncing || getRuntimeSession(jobId) !== session) return;
+    const version = state.version;
+    const revision = ++runtimeRevision;
+    session.syncing = true;
+    let job;
     try {
-        const response = await fetchJobDetails(jobId);
-        if (activeJobId !== jobId || activeRuntimeStream !== stream) return;
-        const job = response.data;
-        const state = runtimeStateStore.get(jobId);
-        if (!state || state.isTerminal) return;
-
-        if (isFinishedJob(job.status)) {
-            const terminal = runtimeStateApi.applyRuntimeMutation(
-                jobId, "stage_changed", { jobId, status: job.status, stage: job.stage }, "fallback"
-            );
-            renderJobRuntime(jobId, terminal);
+        job = (await fetchJobDetails(jobId)).data;
+    } catch (error) {
+        if (getRuntimeSession(jobId) !== session) return;
+        if (error.status === 404) {
             await finishJobMonitoring(jobId);
-        } else if (job.status === "PROCESSING" && state.version === 0) {
-            hydrateJobRuntime(state, job);
-            renderJobRuntime(jobId, state);
+            return;
         }
+        throw error;
+    } finally {
+        session.syncing = false;
+    }
+    if (job.id !== jobId || activeJobId !== jobId || getRuntimeSession(jobId) !== session ||
+        runtimeStateStore.get(jobId) !== state || state.version !== version ||
+        !hydrateJobRuntime(jobId, job, revision)) return;
+
+    if (activeDetailsJobId === jobId) runtimeRenderer.hydrateJobSummary(job);
+    renderJobRuntime(jobId, runtimeStateStore.get(jobId));
+    if (isFinishedJob(job.status)) {
+        try {
+            runtimeListeners.get(jobId)?.onEvent?.("stage_changed", job);
+        } finally {
+            if (getRuntimeSession(jobId) === session) await finishJobMonitoring(jobId);
+        }
+    } else if (job.status === "PROCESSING") {
+        session.restoreTransport();
+    }
+}
+
+async function monitorJobRuntime(jobId) {
+    switchActiveRuntimeStream(jobId);
+    try {
+        await syncMonitoredJob(jobId, getRuntimeSession(jobId));
     } catch (error) {
         console.warn("Erro ao carregar etapa do Job:", error);
     }
@@ -1219,10 +1104,13 @@ async function cancelJobFromCard(jobId, button) {
         button.textContent = "Cancelando...";
     }
     const status = document.getElementById("status");
+    const execution = runtimeStateStore.get(jobId);
 
     try {
         const response = await fetch(`/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
         if (!response.ok) throw new Error("Não foi possível cancelar o Job");
+        // A later submission may already own the same Job ID and a new SSE session.
+        if (execution && runtimeStateStore.get(jobId) !== execution) return;
 
         if (!runtimeStateStore.has(jobId)) runtimeStateStore.set(jobId, createCanonicalRuntimeState(jobId));
         const state = runtimeStateApi.applyRuntimeMutation(
@@ -1230,7 +1118,9 @@ async function cancelJobFromCard(jobId, button) {
         );
         renderJobRuntime(jobId, state);
         await finishJobMonitoring(jobId);
-        status.textContent = "Job cancelado";
+        if (runtimeStateStore.get(jobId) === state && state.status === "CANCELED") {
+            status.textContent = "Job cancelado";
+        }
     } catch (error) {
         console.error("Erro ao cancelar Job:", error);
         status.textContent = "Erro ao cancelar Job";
@@ -1278,13 +1168,17 @@ async function deleteAll() {
 }
 
 async function loadDetails(jobId) {
+    const revision = ++runtimeRevision;
     const details = document.getElementById("details");
     activeDetailsJobId = jobId;
     details.textContent = "Carregando detalhes...";
 
     try {
         const response = await fetchJobDetails(jobId);
-        if (activeDetailsJobId === jobId) renderLegacyDetailsShellBridge(response.data);
+        if (activeDetailsJobId !== jobId) return;
+        hydrateJobRuntime(jobId, response.data, revision);
+        renderLegacyDetailsShellBridge(response.data);
+        renderJobRuntime(jobId, runtimeStateStore.get(jobId));
     } catch (error) {
         if (activeDetailsJobId !== jobId) return;
         console.error("Erro ao carregar detalhes:", error);
@@ -1309,7 +1203,7 @@ function mountLegacyRuntimeDetailsShell(
         </div>
 
         <div class="detail-block">
-            <strong>Tempo de processamento:</strong> <span data-processing-time></span>
+            <strong>Desde o início do Job:</strong> <span id="runtime-elapsed" data-processing-time></span>
         </div>
 
         <div class="detail-block">
@@ -1322,7 +1216,7 @@ function mountLegacyRuntimeDetailsShell(
         </div>
         
         <div class="detail-block">
-            <strong>Stage Atual:</strong>
+            <strong>Etapa:</strong>
 
             <div
                 id="runtime-stage"
@@ -1338,9 +1232,9 @@ function mountLegacyRuntimeDetailsShell(
             </div>
         </div>
 
-        <div class="detail-block">
+        <div class="detail-block" hidden>
 
-            <strong>Download Progress:</strong>
+            <strong>Progresso do download:</strong>
 
             <div
                 style="
@@ -1371,7 +1265,7 @@ function mountLegacyRuntimeDetailsShell(
                     color:#666;
                 "
             >
-                0%
+
             </div>
         </div>
 
@@ -1394,7 +1288,7 @@ function mountLegacyRuntimeDetailsShell(
         </div>
     `;
 
-    detailsEl.querySelector("[data-job-status]").textContent = job.status || "Indisponível";
+    detailsEl.querySelector("[data-job-status]").textContent = getStatusLabel(job.status);
     detailsEl.querySelector("[data-created-at]").textContent = createdAt;
     detailsEl.querySelector("[data-processing-time]").textContent = processingTime;
     detailsEl.querySelector("[data-job-title]").textContent = job.title || "(sem título)";
@@ -1406,12 +1300,7 @@ function renderLegacyDetailsShellBridge(job) {
 
     const createdAt = new Date(job.createdAt).toLocaleString();
 
-    let processingTime = "-";
-
-    if (job.startedAt && job.finishedAt) {
-        const duration = (job.finishedAt - job.startedAt) / 1000 / 60;
-        processingTime = duration.toFixed(2) + " min";
-    }
+    const processingTime = runtimeRenderer.elapsedLabel(job) || "—";
 
     const runtimeState =
         runtimeStateStore.get(job.id);
@@ -1471,7 +1360,9 @@ function renderLegacyDetailsShellBridge(job) {
 
     // evita reset destrutivo quando já existe
     // estado realtime preservado no store
-    if (runtimeState) {
+    if (isFinishedJob(job.status) && !getRuntimeSession(job.id)) {
+        runtimeRenderer.renderTerminalRuntime({ ...job, timeline: runtimeState?.timeline || [] });
+    } else if (runtimeState) {
 
         console.log(
             "[RUNTIME UI] restore from store",
@@ -1501,6 +1392,38 @@ function renderLegacyDetailsShellBridge(job) {
     }
 }
 
+function followSubmission(result, banner) {
+    const { jobId, status, stage, reused } = result;
+    const queued = status === "QUEUED";
+    const terminal = isFinishedJob(status);
+    if (!queued && !terminal && status !== "PROCESSING") {
+        throw new Error("Não foi possível confirmar o processamento do Job.");
+    }
+
+    const previous = runtimeStateStore.get(jobId);
+    const newAttempt = queued || (!terminal && previous?.isTerminal);
+    if (activeJobId === jobId && (newAttempt || terminal)) closeActiveRuntimeStream();
+    if (newAttempt) {
+        // Keep the Job clock, never the previous attempt's terminal flag, events or percentage.
+        const fresh = createCanonicalRuntimeState(jobId);
+        fresh.startedAt = previous?.startedAt ?? null;
+        runtimeStateStore.set(jobId, fresh);
+    }
+    const state = hydrateJobRuntime(jobId, {
+        status: queued ? "PROCESSING" : status, stage
+    }, ++runtimeRevision);
+    if (queued) state.phase = "QUEUED";
+    banner.dataset.jobId = jobId;
+    banner.dataset.resumeAvailable = String(status === "FAILED" && result.resumeAvailable === true);
+    banner.dataset.action = queued ? (reused ? "Job retomado" : "Job criado")
+        : terminal ? "Job existente" : "Job já ativo";
+    renderJobRuntime(jobId, state);
+    if (terminal) return;
+    // Reconcile the current attempt even when the Job is outside the filtered list.
+    if (reused && (newAttempt || activeJobId !== jobId)) monitorJobRuntime(jobId);
+    else switchActiveRuntimeStream(jobId);
+}
+
 async function ingest() {
     const urlInput = document.getElementById("urlInput");
     const fileInput = document.getElementById("mediaFileInput");
@@ -1509,6 +1432,7 @@ async function ingest() {
     const url = urlInput.value.trim();
     const file = fileInput?.files?.[0];
     const button = document.getElementById(file ? "localIngestBtn" : "ingestBtn");
+    delete statusEl.dataset.jobId;
 
     if (!url && !file) {
         statusEl.innerText = "Informe uma URL ou selecione um arquivo";
@@ -1541,33 +1465,16 @@ async function ingest() {
             throw new Error("Resposta inválida do servidor");
         }
 
-        const jobId = data.data.jobId;
-
+        followSubmission(data.data, statusEl);
         if (currentMode === "search") search();
         else loadJobs();
 
-        statusEl.innerText = `Job criado: ${jobId}`;
+        if (data.data.status === "CANCELED" || data.data.status === "FAILED") return;
         urlInput.value = "";
         if (fileInput) {
             fileInput.value = "";
             showSelectedMediaFile(fileInput);
         }
-
-        // ========================================
-        // START REALTIME SSE
-        // ========================================
-
-        if (isFinishedJob(data.data.status)) return;
-
-        switchActiveRuntimeStream(jobId, {
-            onEvent(eventName, payload) {
-                if (payload.status === "DONE") {
-                    statusEl.textContent = "✔ Processamento concluído";
-                } else if (payload.status === "FAILED") {
-                    statusEl.textContent = "❌ Falha no processamento";
-                }
-            }
-        });
 
     } catch (err) {
         console.error("Erro no ingest:", err);
@@ -1631,7 +1538,7 @@ function pollStatus(jobId) {
                 throw new Error("Erro ao consultar status");
             }
 
-            const job = data.data;
+            const job = { ...data.data, id: jobId };
 
             const elapsedSec =
                 Math.floor((Date.now() - start) / 1000);
@@ -1666,40 +1573,6 @@ function pollStatus(jobId) {
     executePoll();
 }
 
-function applyTerminalRuntimeState(
-    runtimeState,
-    job
-) {
-
-    runtimeState.status =
-        job.status;
-
-    runtimeState.isTerminal = true;
-
-    applyRuntimeProgressState(
-        runtimeState,
-        100
-    );
-}
-
-function applyRuntimeProgressState(
-    runtimeState,
-    progress
-) {
-
-    runtimeState.progress =
-        progress;
-}
-
-function applyRuntimeStageState(
-    runtimeState,
-    stage
-) {
-
-    runtimeState.stage =
-        stage;
-}
-
 function updateIngestUI(job, elapsedSec = null) {
 
     if (!job) {
@@ -1728,23 +1601,15 @@ function updateIngestUI(job, elapsedSec = null) {
     const searchInput = document.getElementById("searchInput");
 
     if (job.status === "PROCESSING") {
-        let stage = "Inicializando...";
-        let icon = "⏳";
-
-        if (job.transcription && !job.summary) {
-            stage = "Gerando resumo...";
-            icon = "🧠";
-        } else if (!job.transcription) {
-            stage = "Transcrevendo áudio...";
-            icon = "🎧";
-        }
+        const state = runtimeStateStore.get(job.id);
+        const stage = getRuntimeStageLabel(state?.stage, job.status, state?.phase);
 
         const timeInfo =
             elapsedSec !== null
                 ? ` (${elapsedSec}s)`
                 : "";
 
-        const nextText = `${icon} ${stage}${timeInfo}`;
+        const nextText = `${stage}${timeInfo}`;
 
         if (statusEl.innerText !== nextText) {
             statusEl.innerText = nextText;
@@ -1779,61 +1644,12 @@ function updateIngestUI(job, elapsedSec = null) {
                     job.summary || "(vazio)";
             }
 
-            const runtimeStage =
-                document.getElementById("runtime-stage");
-
-            const isTerminalStatus =
-                job.status === "DONE" ||
-                job.status === "FAILED" ||
-                job.status === "CANCELED";
-
-            const runtimeState =
-                runtimeStateStore.get(job.id);
-
-            if (runtimeState) {
-
-                // TERMINAL IMMUTABILITY
-                if (runtimeState.isTerminal) {
-
-                    console.log(
-                        "[UPDATE INGEST UI] terminal runtime preserved",
-                        job.id
-                    );
-
-                    orchestrateRuntimePanelRerender(job.id);
-
-                    return;
-                }
-
-                if (isTerminalStatus) {
-
-                    applyTerminalRuntimeState(
-                        runtimeState,
-                        job
-                    );
-
-                } else {
-
-                    applyRuntimeStageState(
-                        runtimeState,
-                        runtimeState.stage ||
-                        "CREATED"
-                    );
-                }
-
-                console.log(
-                    "[UPDATE INGEST UI] store update applied",
-                    {
-                        jobId: job.id,
-                        status: runtimeState.status,
-                        stage: runtimeState.stage
-                    }
-                );
-
+            const state = runtimeStateStore.get(job.id);
+            if (state) {
+                runtimeStateApi.applyRuntimeMutation(job.id, "stage_changed", { status: job.status }, "fallback");
                 orchestrateRuntimePanelRerender(job.id);
             }
         }
-
         let query = "";
 
         if (job.summary) {
@@ -1857,8 +1673,16 @@ function updateIngestUI(job, elapsedSec = null) {
     }
 }
 
+function scheduleJobsRefresh() {
+    if (!pageSuspended && pollingActive && currentMode === "jobs" && jobsRefreshTimeout == null) {
+        jobsRefreshTimeout = setTimeout(loadJobs, 4000);
+    }
+}
+
 async function loadJobs() {
+    if (pageSuspended) return;
     const requestId = ++resultsRequestId;
+    const revision = ++runtimeRevision;
     const status = document.getElementById("status");
     const filter = document.getElementById("statusFilter")?.value || "";
     const sort = document.getElementById("sortOrder")?.value || "desc";
@@ -1872,16 +1696,32 @@ async function loadJobs() {
         const response = await jobsApi.fetchJobs({ status: filter, sort, limit: 20 });
         if (requestId !== resultsRequestId) return;
         const items = response?.data?.items || [];
-        renderResults(items);
+        renderResults(items, revision);
         status.textContent = items.length ? "" : "Nenhum job encontrado";
 
-        if (pollingActive && items.some(item => item.status === "PROCESSING")) {
-            jobsRefreshTimeout = setTimeout(loadJobs, 4000);
+        if (items.some(item => item.status === "PROCESSING")) scheduleJobsRefresh();
+        if (pendingRecoveryJobId) {
+            const recover = pendingRecoveryJobId;
+            pendingRecoveryJobId = null;
+            if (!activeJobId && localStorage.getItem("activeRuntimeJobId") === recover) {
+                await bootstrapRuntimeRecovery();
+            }
         }
     } catch (error) {
         if (requestId !== resultsRequestId) return;
+        const wasTracking = activeJobId || localStorage.getItem("activeRuntimeJobId") ||
+            Array.from(document.getElementById("results").children).some(card => card.dataset.jobStatus === "PROCESSING");
+        if (error.transient) {
+            if (wasTracking && pollingActive) {
+                status.textContent = "Conexão interrompida. Aguardando a aplicação para atualizar a lista…";
+                scheduleJobsRefresh();
+            } else {
+                status.textContent = "Aplicação indisponível. Use Atualizar lista quando a conexão voltar.";
+            }
+            return;
+        }
         console.error("Erro ao carregar jobs:", error);
-        status.textContent = "Erro ao carregar jobs";
+        status.textContent = error.status ? `Erro ao carregar jobs (HTTP ${error.status})` : "Erro ao carregar jobs";
     }
 }
 
@@ -1951,11 +1791,12 @@ function syncSelectAll() {
 
 async function bootstrapRuntimeRecovery() {
     const jobId = localStorage.getItem("activeRuntimeJobId");
-    if (!jobId) return;
+    if (!jobId || pageSuspended || activeJobId) return;
 
     try {
+        const revision = ++runtimeRevision;
         const response = await fetchJobDetails(jobId);
-        if (activeJobId || localStorage.getItem("activeRuntimeJobId") !== jobId) return;
+        if (pageSuspended || activeJobId || localStorage.getItem("activeRuntimeJobId") !== jobId) return;
         const job = response.data;
         if (isFinishedJob(job.status)) {
             localStorage.removeItem("activeRuntimeJobId");
@@ -1963,17 +1804,42 @@ async function bootstrapRuntimeRecovery() {
         }
         if (job.status !== "PROCESSING") return;
 
+        hydrateJobRuntime(jobId, job, revision);
+        if (runtimeStateStore.get(jobId)?.isTerminal) return;
         switchActiveRuntimeStream(jobId);
         if (!activeDetailsJobId) renderLegacyDetailsShellBridge(job);
         const state = runtimeStateStore.get(jobId);
-        if (state?.version === 0) {
-            hydrateJobRuntime(state, job);
-            renderJobRuntime(jobId, state);
-        }
+        renderJobRuntime(jobId, state);
     } catch (error) {
+        if (pageSuspended || activeJobId || localStorage.getItem("activeRuntimeJobId") !== jobId) return;
+        if (error.status === 404) {
+            localStorage.removeItem("activeRuntimeJobId");
+            return;
+        }
+        if (error.transient) {
+            pendingRecoveryJobId = jobId;
+            scheduleJobsRefresh();
+            return;
+        }
         console.error("Erro ao recuperar acompanhamento:", error);
     }
 }
+
+window.addEventListener("pagehide", () => {
+    pageSuspended = true;
+    resultsRequestId++;
+    clearTimeout(jobsRefreshTimeout);
+    jobsRefreshTimeout = null;
+    pendingRecoveryJobId = null;
+    closeActiveRuntimeStream(true);
+});
+
+window.addEventListener("pageshow", event => {
+    if (!event.persisted) return;
+    pageSuspended = false;
+    if (currentMode === "jobs" && pollingActive) loadJobs();
+    bootstrapRuntimeRecovery();
+});
 
 window.addEventListener(
     "load",

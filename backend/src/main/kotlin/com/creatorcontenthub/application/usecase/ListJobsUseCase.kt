@@ -4,9 +4,11 @@ import com.creatorcontenthub.application.dto.JobListItemResponse
 import com.creatorcontenthub.application.dto.JobListResponse
 import com.creatorcontenthub.application.port.JobQueryRepository
 import com.creatorcontenthub.domain.model.JobStatus
+import com.creatorcontenthub.infrastructure.runtime.RuntimeEventBus
 
 class ListJobsUseCase(
-    private val repository: JobQueryRepository
+    private val repository: JobQueryRepository,
+    private val runtimeEventBus: RuntimeEventBus
 ) {
 
     fun execute(
@@ -54,6 +56,9 @@ class ListJobsUseCase(
             JobListItemResponse(
                 jobId = it.jobId,
                 status = it.status.name,
+                startedAt = it.startedAt,
+                stage = it.stage,
+                runtime = runtimeEventBus.progress(it.jobId, it.stage, it.runtime),
                 createdAt = it.createdAt,
                 finishedAt = it.finishedAt,
                 hasTranscription = it.hasTranscription,

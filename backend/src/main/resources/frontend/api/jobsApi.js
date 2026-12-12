@@ -1,3 +1,22 @@
+async function fetchJobSnapshot(url, message) {
+    try {
+        const response = await fetch(url);
+        if (!response.ok) {
+            const error = new Error(`${message} (HTTP ${response.status})`);
+            error.status = response.status;
+            error.transient = [408, 502, 503, 504].includes(response.status);
+            throw error;
+        }
+        const payload = await response.json();
+        if (!payload?.success) throw new Error(message);
+        return payload;
+    } catch (error) {
+        // Only transport failures and temporary HTTP responses participate in recovery.
+        if (error.name === "TypeError" || error.name === "NetworkError") error.transient = true;
+        throw error;
+    }
+}
+
 async function fetchJobs({
                              status = "",
                              sort = "desc",
@@ -16,27 +35,18 @@ async function fetchJobs({
         url += `&order=${sort}`;
     }
 
-    const res = await fetch(url);
-
-    if (!res.ok) {
-        throw new Error("Erro ao carregar jobs");
-    }
-
-    return await res.json();
+    return fetchJobSnapshot(url, "Erro ao carregar jobs");
 }
 
 
 async function fetchJobDetails(jobId) {
 
-    const res = await fetch(`/jobs/${jobId}`);
+    const data = await fetchJobSnapshot(`/jobs/${encodeURIComponent(jobId)}`, "Erro ao carregar detalhes");
 
-    const data = await res.json();
-
-    if (!res.ok || !data.success) {
-        throw new Error("Erro ao carregar detalhes");
+    if (!data.data || (data.data.id != null && data.data.id !== jobId)) {
+        throw new Error("Detalhes incompatíveis com o Job solicitado");
     }
-
-    return data;
+    return { ...data, data: { ...data.data, id: jobId } };
 }
 
 async function searchJobs(query) {
