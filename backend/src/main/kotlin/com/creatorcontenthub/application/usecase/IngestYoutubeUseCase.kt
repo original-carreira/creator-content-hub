@@ -21,6 +21,8 @@ import org.postgresql.util.PSQLException
 import java.io.File
 import java.util.UUID
 
+class JobSubmissionConflictException(message: String) : IllegalStateException(message)
+
 class IngestYoutubeUseCase(
     private val videoIngestionPort: VideoIngestionPort,
     private val transcriptionPort: TranscriptionPort,
@@ -40,16 +42,14 @@ class IngestYoutubeUseCase(
 
         require(request.url.isNotBlank()) { "URL must not be blank" }
 
-        val jobId = UUID.randomUUID().toString()
-
         try {
             val now = System.currentTimeMillis()
 
             val videoId = extractVideoId(request.url)
 
             logger.info(
-                "event=video_id_extracted jobId={} videoId={}",
-                jobId,
+                "event=video_id_extracted requestId={} videoId={}",
+                requestId,
                 videoId
             )
 
@@ -66,51 +66,12 @@ class IngestYoutubeUseCase(
                 )
             }
 
-            // CACHE CHECK SEGURO (NULL SAFE)
             val existing = jobRepository.findWithIdByVideoId(videoId)
-
-
-
             if (existing != null) {
-                val (existingJobId, existingJob) = existing
-                val decision = existingJobResolver.resolve(existingJob)
-
-                logger.info(
-                    "event=existing_job_detected jobId={} videoId={} existingJobId={} status={} stage={} decision={}",
-                    jobId,
-                    videoId,
-                    existingJobId,
-                    existingJob.status,
-                    existingJob.stage,
-                    decision
-                )
-
-                when (decision) {
-                    ExistingJobDecision.REUSE_COMPLETED,
-                    ExistingJobDecision.RETURN_PROCESSING,
-                    ExistingJobDecision.ALLOW_RESUME -> {
-
-                        return IngestYoutubeResponse(
-                            jobId = existingJobId,
-                            status = existingJob.status.name,
-                            stage = existingJob.stage.name,
-                            reused = true,
-                            resumeAvailable =
-                                    decision == ExistingJobDecision.ALLOW_RESUME &&
-                                            existingJob.stage != JobStage.UNKNOWN &&
-                                            existingJob.stage != JobStage.COMPLETED
-                        )
-                    }
-
-                    ExistingJobDecision.CREATE_NEW -> {
-                        logger.info(
-                            "event=create_new_job_allowed videoId={}",
-                            videoId
-                        )
-                    }
-                }
+                resolveSubmission(existing.first, existing.second, now, requestId)?.let { return it }
             }
 
+            val jobId = UUID.randomUUID().toString()
             val thumbnailUrl =
                 "https://img.youtube.com/vi/$videoId/hqdefault.jpg"
 
@@ -118,6 +79,14 @@ class IngestYoutubeUseCase(
                 videoId = videoId,
                 thumbnailUrl = thumbnailUrl
             )
+
+            try {
+                jobRepository.create(jobId, initialJob)
+            } catch (ex: PSQLException) {
+                if (ex.sqlState != "23505") throw ex
+                val concurrent = jobRepository.findWithIdByVideoId(videoId) ?: throw ex
+                return resolveSubmission(concurrent.first, concurrent.second, now, requestId) ?: throw ex
+            }
 
             StructuredLogger.log(
                 logger,
@@ -127,63 +96,15 @@ class IngestYoutubeUseCase(
                 status = "CREATED"
             )
 
-            try {
-
-                jobRepository.create(jobId, initialJob)
-
-                metrics.incrementStarted()
-                micrometer.incrementStarted()
-
-                val queueItem = JobQueueItem(
+            jobQueueRepository.enqueue(
+                JobQueueItem(
                     jobId = jobId,
                     status = QueueStatus.PENDING,
                     createdAt = System.currentTimeMillis()
                 )
-
-                jobQueueRepository.enqueue(queueItem)
-
-            } catch (ex: PSQLException) {
-
-                val isUniqueViolation =
-                    ex.sqlState == "23505"
-
-                if (!isUniqueViolation || videoId == null) {
-                    throw ex
-                }
-
-                logger.warn(
-                    "event=concurrent_job_create_detected videoId={} jobId={}",
-                    videoId,
-                    jobId
-                )
-
-                val existing =
-                    jobRepository.findWithIdByVideoId(videoId)
-
-                if (existing == null) {
-                    throw ex
-                }
-
-                val (existingJobId, existingJob) = existing
-
-                logger.info(
-                    "event=existing_job_recovered_after_unique_violation videoId={} existingJobId={} status={} stage={}",
-                    videoId,
-                    existingJobId,
-                    existingJob.status,
-                    existingJob.stage
-                )
-
-                return IngestYoutubeResponse(
-                    jobId = existingJobId,
-                    status = existingJob.status.name,
-                    stage = existingJob.stage.name,
-                    reused = true,
-                    resumeAvailable =
-                        existingJob.stage != JobStage.UNKNOWN &&
-                                existingJob.stage != JobStage.COMPLETED
-                )
-            }
+            )
+            metrics.incrementStarted()
+            micrometer.incrementStarted()
 
             logger.info(
                 "event=job_enqueued jobId={} stage={}",
@@ -202,6 +123,48 @@ class IngestYoutubeUseCase(
         } catch (ex: Exception) {
             throw ex
         }
+    }
+
+    private fun resolveSubmission(
+        jobId: String, observed: JobState, requestedAt: Long, requestId: String
+    ): IngestYoutubeResponse? {
+        val decision = existingJobResolver.resolve(observed)
+        logger.info(
+            "event=existing_job_detected requestId={} jobId={} videoId={} status={} stage={} decision={}",
+            requestId, jobId, observed.videoId, observed.status, observed.stage, decision
+        )
+        if (decision == ExistingJobDecision.CREATE_NEW) return null
+
+        // Only an explicit submission after this failure or cancellation can start another attempt.
+        val finishedAt = observed.finishedAt
+        val resumed = decision == ExistingJobDecision.ALLOW_RESUME && observed.stage.resumable &&
+            finishedAt != null && finishedAt <= requestedAt &&
+            jobQueueRepository.enqueueForResume(jobId, System.currentTimeMillis(), expectedJob = observed)
+
+        val (current, queue) = jobRepository.findWithProgress(jobId)
+            ?: throw JobSubmissionConflictException("O Job não está mais disponível. Envie a URL novamente.")
+        if (current.status == JobStatus.CANCELED) {
+            logger.info("event=job_resume_refused requestId={} jobId={} stage={}", requestId, jobId, current.stage)
+            throw JobSubmissionConflictException(
+                if (current.stage.resumable) "Job $jobId cancelado. Aguarde o encerramento e envie a URL novamente."
+                else "Job $jobId cancelado sem etapa válida para retomada."
+            )
+        }
+        if (current.status == JobStatus.PROCESSING &&
+            queue?.queueStatus != "PENDING" && queue?.queueStatus != "PROCESSING") {
+            throw JobSubmissionConflictException("Job $jobId sem execução confirmada na fila. Envie a URL novamente.")
+        }
+        if (resumed) {
+            logger.info("event=job_resume_enqueued requestId={} jobId={} stage={} queueStatus={}",
+                requestId, jobId, current.stage, queue?.queueStatus)
+        }
+        return IngestYoutubeResponse(
+            jobId = jobId,
+            status = if (resumed && current.status == JobStatus.PROCESSING) "QUEUED" else current.status.name,
+            stage = current.stage.name,
+            reused = true,
+            resumeAvailable = current.status == JobStatus.FAILED && current.stage.resumable
+        )
     }
 
     private fun checkCanceled(jobId: String, stage: String, requestId: String, jobStartTime: Long) {

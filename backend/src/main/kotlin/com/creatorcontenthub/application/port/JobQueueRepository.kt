@@ -1,6 +1,7 @@
 package com.creatorcontenthub.application.port
 
 import com.creatorcontenthub.domain.model.JobQueueItem
+import com.creatorcontenthub.domain.model.JobState
 
 interface JobQueueRepository {
 
@@ -9,6 +10,10 @@ interface JobQueueRepository {
     fun enqueue(item: JobQueueItem)
 
     fun enqueueForResume(jobId: String, createdAt: Long): Boolean
+
+    // Never drop an attempt precondition on a repository that cannot check it atomically.
+    fun enqueueForResume(jobId: String, createdAt: Long, expectedJob: JobState?): Boolean =
+        expectedJob == null && enqueueForResume(jobId, createdAt)
 
     fun claimNextPending(
         workerId: String,
@@ -39,13 +44,14 @@ interface JobQueueRepository {
         queueId: Long,
         retryAt: Long,
         errorMessage: String?
-    )
+    ): Boolean
 
     fun markAsDeadLetter(
         queueId: Long,
         completedAt: Long,
-        errorMessage: String?
-    )
+        errorMessage: String?,
+        diagnostic: String? = errorMessage
+    ): Boolean
 
     fun markCompleted(queueId: Long, completedAt: Long)
 
@@ -53,6 +59,6 @@ interface JobQueueRepository {
         queueId: Long,
         completedAt: Long,
         errorMessage: String?
-    )
+    ): Boolean
 
 }

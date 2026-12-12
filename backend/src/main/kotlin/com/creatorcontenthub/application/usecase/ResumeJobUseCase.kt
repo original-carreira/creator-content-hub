@@ -4,6 +4,7 @@ import com.creatorcontenthub.application.dto.ResumeJobResponse
 import com.creatorcontenthub.application.port.JobQueueRepository
 import com.creatorcontenthub.application.port.JobRepository
 import com.creatorcontenthub.domain.model.JobStage
+import com.creatorcontenthub.domain.model.JobStatus
 
 class ResumeJobUseCase(
     private val repository: JobRepository,
@@ -16,7 +17,7 @@ class ResumeJobUseCase(
             ?: throw IllegalArgumentException("Job not found")
 
         // COMPLETED = NO-OP
-        if (job.stage == JobStage.COMPLETED) {
+        if (job.stage == JobStage.COMPLETED || job.status == JobStatus.DONE) {
 
             return ResumeJobResponse(
                 jobId = jobId,
@@ -27,8 +28,7 @@ class ResumeJobUseCase(
             )
         }
 
-        // UNKNOWN = inválido
-        if (job.stage == JobStage.UNKNOWN) {
+        if (!job.stage.resumable) {
 
             return ResumeJobResponse(
                 jobId = jobId,
@@ -39,11 +39,11 @@ class ResumeJobUseCase(
             )
         }
 
-        val enqueued = queueRepository.enqueueForResume(jobId, System.currentTimeMillis())
+        val enqueued = queueRepository.enqueueForResume(jobId, System.currentTimeMillis(), expectedJob = job)
         val current = repository.findById(jobId)
             ?: throw IllegalArgumentException("Job not found")
 
-        if (current.stage == JobStage.COMPLETED) {
+        if (current.stage == JobStage.COMPLETED || current.status == JobStatus.DONE) {
             return ResumeJobResponse(
                 jobId = jobId,
                 status = current.status.name,
@@ -52,7 +52,7 @@ class ResumeJobUseCase(
                 message = "already completed"
             )
         }
-        if (current.stage == JobStage.UNKNOWN) {
+        if (!current.stage.resumable) {
             return ResumeJobResponse(
                 jobId = jobId,
                 status = current.status.name,
@@ -68,15 +68,15 @@ class ResumeJobUseCase(
                 "resumed successfully"
 
             JobStage.DOWNLOADED ->
+                "resumed from audio generation stage"
+
+            JobStage.AUDIO_GENERATED ->
                 "resumed from transcription stage"
 
             JobStage.TRANSCRIBED ->
                 "resumed from summary stage"
 
             JobStage.SUMMARIZED ->
-                "resumed successfully"
-
-            JobStage.FAILED ->
                 "resumed successfully"
 
             else ->

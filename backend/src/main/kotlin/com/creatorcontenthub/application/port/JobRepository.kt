@@ -1,6 +1,7 @@
 package com.creatorcontenthub.application.port
 
 import com.creatorcontenthub.domain.model.JobState
+import com.creatorcontenthub.application.dto.JobProgress
 import com.creatorcontenthub.domain.model.JobStatus
 
 interface JobRepository {
@@ -12,6 +13,9 @@ interface JobRepository {
     fun delete(jobId: String)
 
     fun findById(jobId: String): JobState?
+
+    fun findWithProgress(jobId: String): Pair<JobState, JobProgress?>? =
+        findById(jobId)?.let { it to null }
 
     fun updateStatus(jobId: String, status: JobStatus)
 

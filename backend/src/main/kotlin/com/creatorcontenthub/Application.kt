@@ -56,7 +56,6 @@ import com.creatorcontenthub.infrastructure.adapter.FallbackSummarizationAdapter
 import com.creatorcontenthub.infrastructure.adapter.FallbackTextProcessorAdapter
 import com.creatorcontenthub.infrastructure.adapter.LocalTextProcessorAdapter
 import com.creatorcontenthub.infrastructure.adapter.PostgresAssetRepository
-import com.creatorcontenthub.infrastructure.adapter.PostgresDeadLetterQueueRepository
 import com.creatorcontenthub.infrastructure.adapter.PostgresJobQueryRepository
 import com.creatorcontenthub.infrastructure.adapter.PostgresJobRepository
 import com.creatorcontenthub.infrastructure.adapter.PostgresJobSearchRepository
@@ -185,9 +184,6 @@ fun Application.module() {
         )
 
     val jobQueueRepository = PostgresJobQueueRepository(dataSource)
-
-    val deadLetterQueueRepository =
-        PostgresDeadLetterQueueRepository(dataSource)
 
     environment.monitor.subscribe(ApplicationStopping) {
         (dataSource as? HikariDataSource)?.close()
@@ -378,7 +374,6 @@ fun Application.module() {
 
     val queueWorker = QueueWorker(
         queueRepository = jobQueueRepository,
-        deadLetterQueueRepository = deadLetterQueueRepository,
         jobRepository = jobRepository,
         jobProcessor = jobProcessor,
         retryPolicy = retryPolicy,

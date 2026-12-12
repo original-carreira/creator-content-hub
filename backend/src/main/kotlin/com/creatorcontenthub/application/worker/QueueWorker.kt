@@ -1,7 +1,6 @@
 package com.creatorcontenthub.application.worker
 
 import com.creatorcontenthub.application.pipeline.JobProcessor
-import com.creatorcontenthub.application.port.DeadLetterQueueRepository
 import com.creatorcontenthub.application.port.JobQueueRepository
 import com.creatorcontenthub.application.port.JobRepository
 import com.creatorcontenthub.domain.exception.JobCanceledException
@@ -9,6 +8,8 @@ import com.creatorcontenthub.domain.model.RetryDecision
 import com.creatorcontenthub.infrastructure.runtime.RuntimeEvent
 import com.creatorcontenthub.infrastructure.runtime.RuntimeEventBus
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
@@ -22,7 +23,6 @@ import com.creatorcontenthub.domain.model.ErrorType
 
 class QueueWorker(
     private val queueRepository: JobQueueRepository,
-    private val deadLetterQueueRepository: DeadLetterQueueRepository,
     private val jobRepository: JobRepository,
     private val jobProcessor: JobProcessor,
     private val retryPolicy: RetryPolicy,
@@ -36,14 +36,14 @@ class QueueWorker(
     private val workerId = UUID.randomUUID().toString()
     private val heartbeatIntervalMs = 15_000L
 
-    suspend fun start() {
+    suspend fun start(stopRequested: () -> Boolean = { false }) {
 
         logger.info(
             "event=worker_started workerId={}",
             workerId
         )
 
-        while (true) {
+        while (!stopRequested()) {
 
             var executionLock: AutoCloseable? = null
             var queueId: Long? = null
@@ -76,6 +76,8 @@ class QueueWorker(
                         workerId
                     )
 
+                    executionLock.close()
+                    executionLock = null
                     delay(2000)
                     continue
                 }
@@ -97,6 +99,10 @@ class QueueWorker(
                     ?: throw IllegalStateException(
                         "Job not found: ${item.jobId}"
                     )
+                if (state.status.isFinal()) {
+                    queueRepository.markCompleted(queueId, System.currentTimeMillis())
+                    continue
+                }
                 val processingStartedAt = System.currentTimeMillis()
 
                 val result = coroutineScope {
@@ -196,6 +202,8 @@ class QueueWorker(
 
                 continue
             } catch (ex: Exception) {
+                // Shutdown leaves the last checkpoint for recovery under the global lock.
+                currentCoroutineContext().ensureActive()
 
                 logger.error(
                     "event=worker_failed_job workerId={} queueId={} message={}",
@@ -224,11 +232,13 @@ class QueueWorker(
 
                             val retryAt = System.currentTimeMillis() + delayMillis
 
-                            queueRepository.scheduleRetry(
+                            val scheduled = queueRepository.scheduleRetry(
                                 queueId = it,
                                 retryAt = retryAt,
                                 errorMessage = ex.message
                             )
+
+                            if (!scheduled) return@let
 
                             logger.warn(
                                 "event=retry_scheduled workerId={} queueId={} jobId={} retryAt={} delayMillis={} attempts={}",
@@ -251,11 +261,12 @@ class QueueWorker(
 
                         RetryDecision.TERMINAL -> {
 
-                            queueRepository.markFailed(
+                            val failed = queueRepository.markFailed(
                                 queueId = it,
                                 completedAt = System.currentTimeMillis(),
                                 errorMessage = ex.message
                             )
+                            if (!failed) return@let
                             ingestionMetrics.incrementFailed(ErrorType.PROCESS_ERROR)
                             micrometerMetrics.incrementFailed(ErrorType.PROCESS_ERROR)
                             micrometerMetrics.recordTotal((System.currentTimeMillis() - (currentItem.startedAt ?: currentItem.createdAt)).coerceAtLeast(0))
@@ -272,6 +283,7 @@ class QueueWorker(
                                 RuntimeEvent(
                                     jobId = currentItem.jobId,
                                     event = "job_failed",
+                                    status = "FAILED",
                                     message = "Terminal job failure"
                                 )
                             )
@@ -279,24 +291,13 @@ class QueueWorker(
 
                         RetryDecision.DLQ -> {
 
-                            deadLetterQueueRepository.insert(
-                                com.creatorcontenthub.domain.model.DeadLetterQueueItem(
-                                    jobId = currentItem.jobId,
-                                    queueId = currentItem.id,
-                                    stage = "QUEUE_WORKER",
-                                    errorMessage = ex.stackTraceToString(),
-                                    failedAt = System.currentTimeMillis(),
-                                    attempts = currentItem.attempts,
-                                    workerId = workerId,
-                                    payloadSnapshot = null
-                                )
-                            )
-
-                            queueRepository.markAsDeadLetter(
+                            val failed = queueRepository.markAsDeadLetter(
                                 queueId = it,
                                 completedAt = System.currentTimeMillis(),
-                                errorMessage = ex.message
+                                errorMessage = ex.message,
+                                diagnostic = ex.stackTraceToString()
                             )
+                            if (!failed) return@let
                             ingestionMetrics.incrementFailed(ErrorType.PROCESS_ERROR)
                             micrometerMetrics.incrementFailed(ErrorType.PROCESS_ERROR)
 

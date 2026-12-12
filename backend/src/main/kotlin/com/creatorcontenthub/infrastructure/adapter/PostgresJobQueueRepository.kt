@@ -2,7 +2,10 @@ package com.creatorcontenthub.infrastructure.adapter
 
 import com.creatorcontenthub.application.port.JobQueueRepository
 import com.creatorcontenthub.domain.model.JobQueueItem
+import com.creatorcontenthub.domain.model.JobStage
+import com.creatorcontenthub.domain.model.JobState
 import com.creatorcontenthub.domain.model.QueueStatus
+import java.sql.Connection
 import javax.sql.DataSource
 
 class PostgresJobQueueRepository(
@@ -35,7 +38,10 @@ class PostgresJobQueueRepository(
         }
     }
 
-    override fun enqueueForResume(jobId: String, createdAt: Long): Boolean {
+    override fun enqueueForResume(jobId: String, createdAt: Long): Boolean =
+        enqueueForResume(jobId, createdAt, null)
+
+    override fun enqueueForResume(jobId: String, createdAt: Long, expectedJob: JobState?): Boolean {
         dataSource.connection.use { conn ->
             conn.autoCommit = false
             try {
@@ -44,14 +50,23 @@ class PostgresJobQueueRepository(
                     stmt.executeQuery().use { it.next() }
                 }
 
-                val jobStage = conn.prepareStatement(
-                    "SELECT stage FROM jobs WHERE job_id = ? FOR UPDATE"
+                val resumable = conn.prepareStatement(
+                    "SELECT status, stage, finished_at FROM jobs WHERE job_id = ? FOR UPDATE"
                 ).use { stmt ->
                     stmt.setString(1, jobId)
-                    stmt.executeQuery().use { rs -> if (rs.next()) rs.getString("stage") else null }
-                } ?: throw IllegalArgumentException("Job not found: $jobId")
+                    stmt.executeQuery().use { rs ->
+                        require(rs.next()) { "Job not found: $jobId" }
+                        val storedStage = rs.getString("stage")
+                        val stage = JobStage.values().firstOrNull { it.name == storedStage }
+                        val status = rs.getString("status")
+                        val sameAttempt = expectedJob == null ||
+                            (status == expectedJob.status.name && stage == expectedJob.stage &&
+                                (rs.getObject("finished_at") as? Number)?.toLong() == expectedJob.finishedAt)
+                        sameAttempt && status != "DONE" && stage?.resumable == true
+                    }
+                }
 
-                if (jobStage == "COMPLETED" || jobStage == "UNKNOWN") {
+                if (!resumable) {
                     conn.commit()
                     return false
                 }
@@ -156,6 +171,7 @@ class PostgresJobQueueRepository(
                 started_at = ?,
                 claimed_by = ?,
                 last_heartbeat_at = ?,
+                retry_at = NULL,
                 attempts = attempts + 1
             WHERE id = (
                 SELECT id
@@ -306,139 +322,71 @@ class PostgresJobQueueRepository(
         }
     }
 
-    override fun requeueOrphanedJob(
-        queueId: Long
-    ): Boolean {
-
-        val sql = """
-            UPDATE job_queue
-            SET
-                status = 'PENDING',
-                claimed_by = NULL,
-                last_heartbeat_at = NULL,
-                started_at = NULL,
-                retry_at = NULL
-            WHERE id = ?
-            AND status = 'PROCESSING'
-        """.trimIndent()
-
-        dataSource.connection.use { conn ->
-            conn.prepareStatement(sql).use { stmt ->
-
-                stmt.setLong(1, queueId)
-
-                return stmt.executeUpdate() > 0
-            }
-        }
-    }
-
-    override fun markFailedMaxAttempts(
-        queueId: Long,
-        completedAt: Long,
-        errorMessage: String?
-    ): Boolean {
-
+    // Resume and cancellation also lock the Job first. Recheck the queue after waiting for it.
+    private fun transitionProcessing(queueId: Long, change: (Connection, String) -> Unit): Boolean {
         dataSource.connection.use { conn ->
             conn.autoCommit = false
             try {
-                val jobId = conn.prepareStatement("SELECT job_id FROM job_queue WHERE id = ? FOR UPDATE").use { stmt ->
+                val job = conn.prepareStatement(
+                    """SELECT q.job_id, (SELECT j.status FROM jobs j WHERE j.job_id=q.job_id FOR UPDATE)
+                       FROM job_queue q WHERE q.id=?"""
+                ).use { stmt ->
                     stmt.setLong(1, queueId)
-                    stmt.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
-                } ?: return false
-                val sql = """
-            UPDATE job_queue
-            SET
-                status = 'FAILED',
-                completed_at = ?,
-                error_message = ?,
-                claimed_by = NULL,
-                last_heartbeat_at = NULL
-            WHERE id = ?
-                """.trimIndent()
-                val changed = conn.prepareStatement(sql).use { stmt ->
-                    stmt.setLong(1, completedAt)
-                    stmt.setString(2, errorMessage)
-                    stmt.setLong(3, queueId)
-                    stmt.executeUpdate() > 0
+                    stmt.executeQuery().use { rs -> if (rs.next()) rs.getString(1) to rs.getString(2) else null }
                 }
-                if (changed) conn.prepareStatement("UPDATE jobs SET status='FAILED', finished_at=?, error_type='PROCESS_ERROR', error_message=? WHERE job_id=? AND status NOT IN ('DONE','CANCELED')").use { stmt ->
-                    stmt.setLong(1, completedAt); stmt.setString(2, errorMessage); stmt.setString(3, jobId); stmt.executeUpdate()
+                val processing = conn.prepareStatement(
+                    "SELECT status FROM job_queue WHERE id=? FOR UPDATE"
+                ).use { stmt ->
+                    stmt.setLong(1, queueId)
+                    stmt.executeQuery().use { it.next() && it.getString(1) == "PROCESSING" }
+                }
+                // A missing Job follows the existing bounded failure policy for its queue item.
+                val eligible = processing && job != null && (job.second == null || job.second == "PROCESSING")
+                if (eligible) {
+                    change(conn, requireNotNull(job).first)
+                } else if (processing && job != null) {
+                    conn.prepareStatement(
+                        """UPDATE job_queue SET status='COMPLETED', completed_at=?, retry_at=NULL,
+                           claimed_by=NULL, last_heartbeat_at=NULL WHERE id=?"""
+                    ).use { stmt ->
+                        stmt.setLong(1, System.currentTimeMillis())
+                        stmt.setLong(2, queueId)
+                        stmt.executeUpdate()
+                    }
                 }
                 conn.commit()
-                return changed
-            } catch (exception: Exception) {
+                return eligible
+            } catch (ex: Exception) {
                 conn.rollback()
-                throw exception
+                throw ex
             }
         }
     }
 
-    override fun scheduleRetry(
-        queueId: Long,
-        retryAt: Long,
-        errorMessage: String?
-    ) {
+    override fun requeueOrphanedJob(queueId: Long): Boolean =
+        requeue(queueId, null, null)
 
-        val sql = """
-            UPDATE job_queue
-            SET
-                status = 'PENDING',
-                retry_at = ?,
-                error_message = ?,
-                claimed_by = NULL,
-                last_heartbeat_at = NULL,
-                started_at = NULL
-            WHERE id = ?
-        """.trimIndent()
+    override fun scheduleRetry(queueId: Long, retryAt: Long, errorMessage: String?): Boolean =
+        requeue(queueId, retryAt, errorMessage)
 
-        dataSource.connection.use { conn ->
-            conn.prepareStatement(sql).use { stmt ->
-
-                stmt.setLong(1, retryAt)
-                stmt.setString(2, errorMessage)
+    private fun requeue(queueId: Long, retryAt: Long?, error: String?) =
+        transitionProcessing(queueId) { conn, _ ->
+            conn.prepareStatement(
+                """UPDATE job_queue SET status='PENDING', retry_at=?, error_message=COALESCE(?, error_message),
+                   claimed_by=NULL, last_heartbeat_at=NULL, started_at=NULL WHERE id=?"""
+            ).use { stmt ->
+                stmt.setObject(1, retryAt, java.sql.Types.BIGINT)
+                stmt.setString(2, error)
                 stmt.setLong(3, queueId)
-
                 stmt.executeUpdate()
             }
         }
-    }
 
-    override fun markAsDeadLetter(
-        queueId: Long,
-        completedAt: Long,
-        errorMessage: String?
-    ) {
+    override fun markFailedMaxAttempts(queueId: Long, completedAt: Long, errorMessage: String?): Boolean =
+        markFailed(queueId, completedAt, errorMessage)
 
-        dataSource.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                val jobId = conn.prepareStatement("SELECT job_id FROM job_queue WHERE id = ? FOR UPDATE").use { stmt ->
-                    stmt.setLong(1, queueId)
-                    stmt.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
-                } ?: return
-                val sql = """
-            UPDATE job_queue
-            SET
-                status = 'FAILED',
-                completed_at = ?,
-                error_message = ?,
-                claimed_by = NULL,
-                last_heartbeat_at = NULL
-            WHERE id = ?
-                """.trimIndent()
-                conn.prepareStatement(sql).use { stmt ->
-                    stmt.setLong(1, completedAt); stmt.setString(2, errorMessage); stmt.setLong(3, queueId); stmt.executeUpdate()
-                }
-                conn.prepareStatement("UPDATE jobs SET status='FAILED', finished_at=?, error_type='PROCESS_ERROR', error_message=? WHERE job_id=? AND status NOT IN ('DONE','CANCELED')").use { stmt ->
-                    stmt.setLong(1, completedAt); stmt.setString(2, errorMessage); stmt.setString(3, jobId); stmt.executeUpdate()
-                }
-                conn.commit()
-            } catch (exception: Exception) {
-                conn.rollback()
-                throw exception
-            }
-        }
-    }
+    override fun markAsDeadLetter(queueId: Long, completedAt: Long, errorMessage: String?, diagnostic: String?): Boolean =
+        finishFailure(queueId, completedAt, errorMessage, diagnostic ?: "Maximum attempts reached")
 
     override fun markCompleted(
         queueId: Long,
@@ -451,8 +399,9 @@ class PostgresJobQueueRepository(
                 completed_at = ?,
                 claimed_by = NULL,
                 last_heartbeat_at = NULL,
+                error_message = NULL,
                 retry_at = NULL
-            WHERE id = ?
+            WHERE id = ? AND status = 'PROCESSING'
         """.trimIndent()
 
         dataSource.connection.use { conn ->
@@ -466,40 +415,38 @@ class PostgresJobQueueRepository(
         }
     }
 
-    override fun markFailed(
-        queueId: Long,
-        completedAt: Long,
-        errorMessage: String?
-    ) {
+    override fun markFailed(queueId: Long, completedAt: Long, errorMessage: String?): Boolean =
+        finishFailure(queueId, completedAt, errorMessage, null)
 
-        dataSource.connection.use { conn ->
-            conn.autoCommit = false
-            try {
-                val jobId = conn.prepareStatement("SELECT job_id FROM job_queue WHERE id = ? FOR UPDATE").use { stmt ->
-                    stmt.setLong(1, queueId)
-                    stmt.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
-                } ?: return
-                val sql = """
-            UPDATE job_queue
-            SET status = 'FAILED',
-                completed_at = ?,
-                error_message = ?,
-                claimed_by = NULL,
-                last_heartbeat_at = NULL,
-                retry_at = NULL
-            WHERE id = ?
-                """.trimIndent()
-                conn.prepareStatement(sql).use { stmt ->
-                    stmt.setLong(1, completedAt); stmt.setString(2, errorMessage); stmt.setLong(3, queueId); stmt.executeUpdate()
+    private fun finishFailure(queueId: Long, completedAt: Long, error: String?, deadLetter: String?) =
+        transitionProcessing(queueId) { conn, jobId ->
+            if (deadLetter != null) {
+                conn.prepareStatement(
+                    """INSERT INTO dead_letter_queue (job_id,queue_id,stage,error_message,failed_at,attempts,worker_id)
+                       SELECT job_id,id,'QUEUE_WORKER',?,?,attempts,claimed_by FROM job_queue WHERE id=?"""
+                ).use { stmt ->
+                    stmt.setString(1, deadLetter)
+                    stmt.setLong(2, completedAt)
+                    stmt.setLong(3, queueId)
+                    stmt.executeUpdate()
                 }
-                conn.prepareStatement("UPDATE jobs SET status='FAILED', finished_at=?, error_type='PROCESS_ERROR', error_message=? WHERE job_id=? AND status NOT IN ('DONE','CANCELED')").use { stmt ->
-                    stmt.setLong(1, completedAt); stmt.setString(2, errorMessage); stmt.setString(3, jobId); stmt.executeUpdate()
-                }
-                conn.commit()
-            } catch (exception: Exception) {
-                conn.rollback()
-                throw exception
+            }
+            conn.prepareStatement(
+                """UPDATE job_queue SET status='FAILED', completed_at=?, error_message=?, claimed_by=NULL,
+                   last_heartbeat_at=NULL, retry_at=NULL WHERE id=?"""
+            ).use { stmt ->
+                stmt.setLong(1, completedAt)
+                stmt.setString(2, error)
+                stmt.setLong(3, queueId)
+                stmt.executeUpdate()
+            }
+            conn.prepareStatement(
+                "UPDATE jobs SET status='FAILED', finished_at=?, error_type='PROCESS_ERROR', error_message=? WHERE job_id=?"
+            ).use { stmt ->
+                stmt.setLong(1, completedAt)
+                stmt.setString(2, error)
+                stmt.setString(3, jobId)
+                stmt.executeUpdate()
             }
         }
-    }
 }

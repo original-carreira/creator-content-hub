@@ -8,5 +8,7 @@ enum class JobStage {
     TRANSCRIBED,
     SUMMARIZED,
     COMPLETED,
-    FAILED
+    FAILED;
+
+    val resumable: Boolean get() = this != UNKNOWN && this != COMPLETED && this != FAILED
 }

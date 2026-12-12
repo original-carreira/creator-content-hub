@@ -1,7 +1,9 @@
 package com.creatorcontenthub.infrastructure.adapter
 
 import com.creatorcontenthub.application.port.JobRepository
+import com.creatorcontenthub.application.dto.JobProgress
 import com.creatorcontenthub.application.port.JobDeletionCoordinator
+import com.creatorcontenthub.domain.exception.JobCanceledException
 import com.creatorcontenthub.domain.exception.JobCurrentlyProcessingException
 import com.creatorcontenthub.domain.model.ErrorType
 import com.creatorcontenthub.domain.model.JobStage
@@ -131,7 +133,7 @@ class PostgresJobRepository(
                 summary_path = ?,
                 audio_path = ?,
                 video_path = ?
-            WHERE job_id = ?
+            WHERE job_id = ? AND status <> 'CANCELED'
         """.trimIndent()
 
         dataSource.connection.use { conn ->
@@ -159,7 +161,14 @@ class PostgresJobRepository(
 
                 stmt.setString(19, jobId)
 
-                stmt.executeUpdate()
+                if (stmt.executeUpdate() == 0) {
+                    val canceled = conn.prepareStatement("SELECT status FROM jobs WHERE job_id=?").use { lookup ->
+                        lookup.setString(1, jobId)
+                        lookup.executeQuery().use { it.next() && it.getString(1) == "CANCELED" }
+                    }
+                    if (canceled) throw JobCanceledException()
+                    throw IllegalStateException("Job no longer available: $jobId")
+                }
             }
         }
     }
@@ -217,8 +226,13 @@ class PostgresJobRepository(
         }
     }
 
-    override fun findById(jobId: String): JobState? {
-        val sql = "SELECT * FROM jobs WHERE job_id = ?"
+    override fun findById(jobId: String): JobState? = readJob(jobId, false)?.first
+
+    override fun findWithProgress(jobId: String) = readJob(jobId, true)
+
+    private fun readJob(jobId: String, withProgress: Boolean): Pair<JobState, JobProgress?>? {
+        val join = if (withProgress) JOB_PROGRESS_JOIN else ""
+        val sql = "SELECT * FROM jobs $join WHERE job_id = ?"
 
         dataSource.connection.use { conn ->
             conn.prepareStatement(sql).use { stmt ->
@@ -250,12 +264,16 @@ class PostgresJobRepository(
                         safeFinishedAt = createdAt
                     }
 
-                    val transcriptionDb = rs.getString("transcription")
-                    val safeTranscription =
-                        if (status == JobStatus.DONE && transcriptionDb.isNullOrBlank())
-                            "[transcription missing]"
-                        else
-                            transcriptionDb
+                    val transcriptJson = rs.getString("transcript_json")
+
+                    val transcript =
+                        transcriptJson
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let {
+                                json.decodeFromString<Transcript>(it)
+                            }
+
+                    val safeTranscription = rs.transcriptionText(status, transcript)
 
                     val safeTranscriptionCompletedAt =
                         if (!safeTranscription.isNullOrBlank())
@@ -270,15 +288,6 @@ class PostgresJobRepository(
                         else
                             null
 
-                    val transcriptJson = rs.getString("transcript_json")
-
-                    val transcript =
-                        transcriptJson
-                            ?.takeIf { it.isNotBlank() }
-                            ?.let {
-                                json.decodeFromString<Transcript>(it)
-                            }
-
                     val rawErrorType = rs.getString("error_type")
                     val safeErrorType =
                         if (status == JobStatus.FAILED) {
@@ -289,7 +298,7 @@ class PostgresJobRepository(
 
                     val errorMessage = rs.getString("error_message")
 
-                    return JobState(
+                    val state = JobState(
                         status = status,
                         stage = runCatching {
                             JobStage.valueOf(rs.getString("stage"))
@@ -315,6 +324,7 @@ class PostgresJobRepository(
                         audioPath = rs.getString("audio_path")?.takeIf { it.isNotBlank() },
                         videoPath = rs.getString("video_path")?.takeIf { it.isNotBlank() }
                     )
+                    return state to if (withProgress) rs.jobProgress() else null
                 }
             }
         }
@@ -370,23 +380,40 @@ class PostgresJobRepository(
 
     override fun markCanceledIfNotFinal(jobId: String): Boolean {
 
-        val sql = """
-        UPDATE jobs
-        SET status = ?, finished_at = ?
-        WHERE job_id = ?
-        AND status NOT IN ('DONE','FAILED','CANCELED')
-    """.trimIndent()
-
         dataSource.connection.use { conn ->
-            conn.prepareStatement(sql).use { stmt ->
-                stmt.setString(1, JobStatus.CANCELED.name)
-                stmt.setLong(2, System.currentTimeMillis())
-                stmt.setString(3, jobId)
-
-                val rows = stmt.executeUpdate()
-                return rows > 0
+            conn.autoCommit = false
+            try {
+                val now = System.currentTimeMillis()
+                val changed = conn.prepareStatement(
+                    "UPDATE jobs SET status='CANCELED', finished_at=? WHERE job_id=? AND status='PROCESSING'"
+                ).use { stmt ->
+                    stmt.setLong(1, now)
+                    stmt.setString(2, jobId)
+                    stmt.executeUpdate() == 1
+                }
+                if (changed) conn.prepareStatement(
+                    """UPDATE job_queue SET status='COMPLETED', completed_at=?, retry_at=NULL,
+                       last_heartbeat_at=NULL, claimed_by=NULL WHERE job_id=? AND status='PENDING'"""
+                ).use { stmt ->
+                    stmt.setLong(1, now)
+                    stmt.setString(2, jobId)
+                    stmt.executeUpdate()
+                }
+                conn.commit()
+                return changed
+            } catch (ex: Exception) {
+                conn.rollback()
+                throw ex
             }
         }
+    }
+
+    private fun java.sql.ResultSet.transcriptionText(status: JobStatus, transcript: Transcript?): String? {
+        val text = getString("transcription")
+        if (status != JobStatus.DONE || !text.isNullOrBlank()) return text
+        val silentVideo = !getString("video_path").isNullOrBlank() &&
+            getString("audio_path").isNullOrBlank()
+        return if (silentVideo || transcript?.hasNoSpeech == true) null else "[transcription missing]"
     }
 
     private fun java.sql.PreparedStatement.setLongOrNull(index: Int, value: Long?) {
@@ -424,12 +451,15 @@ class PostgresJobRepository(
                         safeFinishedAt = createdAt
                     }
 
-                    val transcriptionDb = rs.getString("transcription")
-                    val safeTranscription =
-                        if (status == JobStatus.DONE && transcriptionDb.isNullOrBlank())
-                            "[transcription missing]"
-                        else
-                            transcriptionDb
+                    val transcriptJson = rs.getString("transcript_json")
+                    val transcript =
+                        transcriptJson
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let {
+                                json.decodeFromString<Transcript>(it)
+                            }
+
+                    val safeTranscription = rs.transcriptionText(status, transcript)
 
                     val safeTranscriptionCompletedAt =
                         if (!safeTranscription.isNullOrBlank())
@@ -443,14 +473,6 @@ class PostgresJobRepository(
                             summaryCompletedAtDb ?: createdAt
                         else
                             null
-
-                    val transcriptJson = rs.getString("transcript_json")
-                    val transcript =
-                        transcriptJson
-                            ?.takeIf { it.isNotBlank() }
-                            ?.let {
-                                json.decodeFromString<Transcript>(it)
-                            }
 
                     val rawErrorType = rs.getString("error_type")
                     val safeErrorType =
@@ -538,12 +560,15 @@ class PostgresJobRepository(
                         safeFinishedAt = createdAt
                     }
 
-                    val transcriptionDb = rs.getString("transcription")
-                    val safeTranscription =
-                        if (status == JobStatus.DONE && transcriptionDb.isNullOrBlank())
-                            "[transcription missing]"
-                        else
-                            transcriptionDb
+                    val transcriptJson = rs.getString("transcript_json")
+                    val transcript =
+                        transcriptJson
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let {
+                                json.decodeFromString<Transcript>(it)
+                            }
+
+                    val safeTranscription = rs.transcriptionText(status, transcript)
 
                     val safeTranscriptionCompletedAt =
                         if (!safeTranscription.isNullOrBlank())
@@ -557,14 +582,6 @@ class PostgresJobRepository(
                             summaryCompletedAtDb ?: createdAt
                         else
                             null
-
-                    val transcriptJson = rs.getString("transcript_json")
-                    val transcript =
-                        transcriptJson
-                            ?.takeIf { it.isNotBlank() }
-                            ?.let {
-                                json.decodeFromString<Transcript>(it)
-                            }
 
                     val rawErrorType = rs.getString("error_type")
                     val safeErrorType =

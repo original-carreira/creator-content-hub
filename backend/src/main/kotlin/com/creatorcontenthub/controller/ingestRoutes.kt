@@ -5,6 +5,7 @@ import com.creatorcontenthub.application.dto.IngestYoutubeRequest
 import com.creatorcontenthub.application.port.JobRepository
 import com.creatorcontenthub.application.usecase.CancelJobUseCase
 import com.creatorcontenthub.application.usecase.IngestYoutubeUseCase
+import com.creatorcontenthub.application.usecase.JobSubmissionConflictException
 import com.creatorcontenthub.application.usecase.IngestLocalMediaUseCase
 import com.creatorcontenthub.infrastructure.adapter.LocalMediaInspectionUnavailableException
 import com.creatorcontenthub.application.usecase.ListJobsUseCase
@@ -84,6 +85,8 @@ fun Route.ingestRoutes(
             )
             call.respondSuccess(response)
 
+        } catch (ex: JobSubmissionConflictException) {
+            call.respondError(HttpStatusCode.Conflict, ex.message ?: "Job indisponível para retomada")
         } catch (ex: TooManyRequestsException) {
 
             call.respondError(
