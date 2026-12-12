@@ -33,8 +33,10 @@ class SummaryStep(
             "transcription is required for summary step"
         }
 
+        check(transcription.isNotBlank()) { "Cannot summarize an empty transcription" }
         val result: SummarizationResult =
             summarizationPort.summarize(transcription)
+        check(result.summary.isNotBlank()) { "Summarization returned an empty result" }
 
         val now = System.currentTimeMillis()
 
@@ -51,16 +53,12 @@ class SummaryStep(
             summaryCompletedAt = now
         )
 
-        jobRepository.update(
-            jobId,
-            updated
-        )
-
         assetRegistrationService.register(
             jobId = jobId,
             assetType = AssetType.SUMMARY,
             storagePath = summaryPath
         )
+        jobRepository.update(jobId, updated)
 
         return updated
     }

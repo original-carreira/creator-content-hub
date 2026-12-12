@@ -1,11 +1,15 @@
 package com.creatorcontenthub.application.pipeline
 
 import com.creatorcontenthub.application.port.JobRepository
-import com.creatorcontenthub.domain.model.JobSource
+import com.creatorcontenthub.domain.exception.JobCanceledException
 import com.creatorcontenthub.domain.model.JobStage
 import com.creatorcontenthub.domain.model.JobState
+import com.creatorcontenthub.domain.model.JobStatus
 import com.creatorcontenthub.infrastructure.runtime.RuntimeEvent
 import com.creatorcontenthub.infrastructure.runtime.RuntimeEventBus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.slf4j.LoggerFactory
 
 class JobProcessor(
@@ -51,7 +55,10 @@ class JobProcessor(
 
         for (step in executableSteps) {
 
-            if (!shouldExecuteStep(current.stage, step.supportedStage)) continue
+            if (current.status.isFinal()) break
+            if (current.stage != step.supportedStage) continue
+            currentCoroutineContext().ensureActive()
+            if (jobRepository.isCanceled(jobId)) throw JobCanceledException()
 
             val stageBefore = current.stage
             val startedAt = System.currentTimeMillis()
@@ -95,6 +102,10 @@ class JobProcessor(
                     )
                 )
 
+            } catch (ex: JobCanceledException) {
+                throw ex
+            } catch (ex: CancellationException) {
+                throw ex
             } catch (ex: Exception) {
 
                 val duration = System.currentTimeMillis() - startedAt
@@ -122,6 +133,9 @@ class JobProcessor(
             }
         }
 
+        check(current.status == JobStatus.DONE && current.stage == JobStage.COMPLETED) {
+            "Pipeline stopped without a completed job at ${current.stage}"
+        }
         logger.info(
             "event=resume_completed jobId={} finalStage={}",
             jobId,
@@ -134,9 +148,10 @@ class JobProcessor(
                 event = "job_completed",
                 stage = current.stage.name,
                 status = current.status.name,
-                message = if (current.source == JobSource.LOCAL &&
-                    current.stage == JobStage.COMPLETED && current.videoPath != null && current.audioPath == null) {
+                message = if (current.completedWithoutAudio) {
                     "Vídeo sem faixa de áudio processado; geração de áudio, transcrição e resumo não aplicáveis."
+                } else if (current.completedWithoutSpeech) {
+                    "Mídia processada sem fala transcritível."
                 } else "Pipeline completed"
             )
         )

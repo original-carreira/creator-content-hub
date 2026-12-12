@@ -41,16 +41,12 @@ class DownloadStep(
             title = result.title
         )
 
-        jobRepository.update(
-            jobId,
-            updated
-        )
-
         assetRegistrationService.register(
             jobId = jobId,
             assetType = AssetType.VIDEO,
             storagePath = result.videoPath
         )
+        jobRepository.update(jobId, updated)
 
         return updated
     }

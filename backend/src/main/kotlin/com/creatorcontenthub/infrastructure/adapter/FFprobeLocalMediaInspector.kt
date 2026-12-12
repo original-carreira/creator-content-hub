@@ -30,17 +30,25 @@ class FFprobeLocalMediaInspector : LocalMediaAudioTrackInspector {
         require(file.isFile && file.length() > 0L) { "O arquivo de mídia está ausente ou vazio." }
         val output = runCommand(
             command = listOf(
-                "ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json",
+                "ffprobe", "-v", "error", "-show_entries", "stream=codec_type:stream_disposition=attached_pic", "-of", "json",
                 file.absolutePath
             ),
             timeoutSeconds = 20,
             failureMessage = "Não foi possível identificar as faixas da mídia com FFprobe."
         )
+        return audioTrackFromProbe(output)
+    }
+
+    internal fun audioTrackFromProbe(output: String): Boolean {
         val root = try { Json.parseToJsonElement(output).jsonObject }
         catch (_: Exception) { throw IllegalArgumentException("As faixas do arquivo não puderam ser identificadas.") }
-        return root["streams"]?.jsonArray.orEmpty().any {
-            it.jsonObject["codec_type"]?.jsonPrimitive?.content == "audio"
-        }
+        val streams = root["streams"]?.jsonArray.orEmpty().map { it.jsonObject }
+        if (streams.any { it["codec_type"]?.jsonPrimitive?.content == "audio" }) return true
+        require(streams.any {
+            it["codec_type"]?.jsonPrimitive?.content == "video" &&
+                it["disposition"]?.jsonObject?.get("attached_pic")?.jsonPrimitive?.content == "0"
+        }) { "FFprobe não confirmou uma faixa de áudio ou vídeo visual." }
+        return false
     }
 
     fun inspect(file: File): LocalMediaInspection {

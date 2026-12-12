@@ -7,7 +7,6 @@ import com.creatorcontenthub.application.service.AssetRegistrationService
 import com.creatorcontenthub.domain.model.AssetType
 import com.creatorcontenthub.domain.model.JobStage
 import com.creatorcontenthub.domain.model.JobState
-import com.creatorcontenthub.domain.model.JobSource
 import com.creatorcontenthub.domain.model.JobStatus
 
 class GenerateAudioStep(
@@ -33,11 +32,7 @@ class GenerateAudioStep(
             "videoPath is required for audio generation step"
         }
 
-        if (
-            job.source == JobSource.LOCAL &&
-            !localMediaAudioTrackInspector.hasAudioTrack(java.io.File(videoPath))
-        ) {
-            require(!job.videoPath.isNullOrBlank()) { "A local video without audio must retain its source file." }
+        if (!localMediaAudioTrackInspector.hasAudioTrack(java.io.File(videoPath))) {
             val completed = job.copy(
                 status = JobStatus.DONE,
                 stage = JobStage.COMPLETED,
@@ -59,16 +54,12 @@ class GenerateAudioStep(
             audioPath = audioPath
         )
 
-        jobRepository.update(
-            jobId,
-            updated
-        )
-
         assetRegistrationService.register(
             jobId = jobId,
             assetType = AssetType.AUDIO,
             storagePath = audioPath
         )
+        jobRepository.update(jobId, updated)
 
         return updated
     }

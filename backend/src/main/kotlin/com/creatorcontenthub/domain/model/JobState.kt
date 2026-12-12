@@ -27,6 +27,16 @@ data class JobState(
     val videoPath: String? = null
 ) {
 
+    val completedWithoutAudio: Boolean get() =
+        status == JobStatus.DONE && stage == JobStage.COMPLETED &&
+            !videoPath.isNullOrBlank() && audioPath.isNullOrBlank() && transcript == null &&
+            transcription == null && summary == null && transcriptionPath == null && summaryPath == null
+
+    val completedWithoutSpeech: Boolean get() =
+        status == JobStatus.DONE && stage == JobStage.COMPLETED && !audioPath.isNullOrBlank() &&
+            transcript?.hasNoSpeech == true && transcription == null && summary == null &&
+            transcriptionPath == null && summaryPath == null
+
     init {
 
         if (status == JobStatus.FAILED) {
@@ -70,9 +80,7 @@ data class JobState(
                 "COMPLETED stage requires DONE status"
             }
 
-            val localVideoWithoutAudio = source == JobSource.LOCAL &&
-                !videoPath.isNullOrBlank() && audioPath.isNullOrBlank()
-            if (!localVideoWithoutAudio) {
+            if (!completedWithoutAudio && !completedWithoutSpeech) {
                 require(!transcription.isNullOrBlank()) {
                     "COMPLETED stage requires transcription"
                 }

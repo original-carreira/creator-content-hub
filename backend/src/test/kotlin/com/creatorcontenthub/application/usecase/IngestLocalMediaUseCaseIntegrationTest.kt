@@ -112,9 +112,9 @@ class IngestLocalMediaUseCaseIntegrationTest {
         override fun findExpiredProcessingJobs(heartbeatTimeoutBefore: Long) = emptyList<JobQueueItem>()
         override fun requeueOrphanedJob(queueId: Long) = false
         override fun markFailedMaxAttempts(queueId: Long, completedAt: Long, errorMessage: String?) = false
-        override fun scheduleRetry(queueId: Long, retryAt: Long, errorMessage: String?) = Unit
-        override fun markAsDeadLetter(queueId: Long, completedAt: Long, errorMessage: String?) = Unit
+        override fun scheduleRetry(queueId: Long, retryAt: Long, errorMessage: String?) = false
+        override fun markAsDeadLetter(queueId: Long, completedAt: Long, errorMessage: String?, diagnostic: String?) = false
         override fun markCompleted(queueId: Long, completedAt: Long) = Unit
-        override fun markFailed(queueId: Long, completedAt: Long, errorMessage: String?) = Unit
+        override fun markFailed(queueId: Long, completedAt: Long, errorMessage: String?) = false
     }
 }
