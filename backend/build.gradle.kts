@@ -44,3 +44,9 @@ kotlin {
 application {
     mainClass.set("com.creatorcontenthub.ApplicationKt")
 }
+
+tasks.processResources {
+    from("../tools/windows-installer/LEIA-ME.txt") {
+        into("frontend")
+    }
+}

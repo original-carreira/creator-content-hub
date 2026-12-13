@@ -1,0 +1,120 @@
+﻿CREATOR CONTENT HUB — GUIA DO USUÁRIO
+Versão 1.57.0 para Windows x64
+
+============================================================
+TRÊS DIRETÓRIOS PRINCIPAIS
+============================================================
+
+1. INSTALAÇÃO DO PROGRAMA
+%LOCALAPPDATA%\Programs\CreatorContentHub
+Contém o programa e este LEIA-ME.txt.
+
+2. PERFIL OPERACIONAL
+%LOCALAPPDATA%\CreatorContentHub\Launcher
+Copie esta pasta inteira para fazer backup.
+
+3. ARQUIVOS DE MÍDIA MANIPULADOS
+%LOCALAPPDATA%\CreatorContentHub\Launcher\data\media
+Reúne os vídeos, áudios, transcrições e arquivos dos trabalhos.
+
+COMO ABRIR UMA PASTA
+
+Copie a linha que começa com %LOCALAPPDATA%. Pressione Windows + R,
+cole o caminho e pressione Enter. No Explorador de Arquivos, você
+também pode usar Ctrl + L, colar o caminho e pressionar Enter.
+O Windows encontra a pasta da sua conta mesmo com AppData oculta.
+
+Nos caminhos com <ID>, substitua <ID> pelo identificador do trabalho
+(Job). Se não souber o ID, abra a pasta indicada antes de <ID>
+e procure a subpasta pela data.
+
+ONDE ENCONTRAR CADA ARQUIVO
+
+Vídeos baixados do YouTube
+%LOCALAPPDATA%\CreatorContentHub\Launcher\data\media\video
+
+Vídeos locais e outros arquivos do Job
+%LOCALAPPDATA%\CreatorContentHub\Launcher\data\media\jobs\<ID>
+Essa pasta pode conter a mídia enviada, a miniatura, a transcrição
+(transcription.txt) e o resumo (summary.txt). Não mova nem renomeie
+os arquivos usados pela aplicação.
+
+Áudio gerado para cada Job
+%LOCALAPPDATA%\CreatorContentHub\Launcher\data\media\jobs\<ID>\assets\audio
+
+Pasta geral de áudio
+%LOCALAPPDATA%\CreatorContentHub\Launcher\data\media\audio
+Esta pasta pode estar vazia mesmo quando há áudio na pasta do Job.
+
+Transcrições e legendas
+%LOCALAPPDATA%\CreatorContentHub\Launcher\data\media\transcription\<ID>
+Os formatos podem incluir TXT, JSON, SRT, TSV e VTT. A disponibilidade
+depende da etapa concluída e da presença de áudio e fala na mídia.
+
+Configurações
+%LOCALAPPDATA%\CreatorContentHub\Launcher\config
+
+Instância local do PostgreSQL
+%LOCALAPPDATA%\CreatorContentHub\Launcher\data\postgres
+
+Arquivos internos do banco de dados
+%LOCALAPPDATA%\CreatorContentHub\Launcher\data\postgres\data
+Não edite, substitua ou copie esses arquivos separadamente. A lista de
+Jobs depende do banco. Copiar apenas as mídias não restaura o histórico.
+
+Registros de funcionamento (logs)
+%LOCALAPPDATA%\CreatorContentHub\Launcher\logs
+Revise os registros antes de compartilhá-los. Eles podem conter nomes
+de arquivos e endereços de mídia.
+
+ABRIR E ENCERRAR
+
+Abra o Creator Content Hub pelo menu Iniciar. Quando a aplicação estiver
+pronta, a página inicial abrirá no navegador. Para voltar a ela, use
+“Abrir no navegador” na janela de controles.
+
+Fechar a aba do navegador ou clicar no X da janela mantém a aplicação
+em execução. Para ver os controles, abra o programa novamente pelo menu
+Iniciar ou dê dois cliques no ícone perto do relógio do Windows.
+Se o ícone estiver oculto, clique na seta para cima.
+
+• Aguardar e encerrar — deixa a tentativa atual terminar e encerra os
+  serviços. Use antes de fazer backup, atualizar ou desinstalar.
+  Os demais itens da fila ficam para a próxima abertura.
+
+• Encerrar agora — pede confirmação e interrompe o processamento em curso.
+  Na próxima abertura, os trabalhos que puderem ser recuperados voltarão
+  à fila. Para cancelar um trabalho de propósito, use “Cancelar” no Job.
+  Um Job cancelado exige uma ação explícita para ser retomado.
+
+Aguarde a mensagem “Serviços encerrados.” e o fechamento da janela
+antes de copiar os dados ou desligar o computador.
+
+BACKUP, ATUALIZAÇÃO E DESINSTALAÇÃO
+
+1. Selecione “Aguardar e encerrar” e espere o encerramento completo.
+2. Abra %LOCALAPPDATA%\CreatorContentHub e copie a pasta Launcher inteira
+   para um local seguro em outra unidade. Inclua todas as subpastas.
+3. Identifique a cópia com a data e confira se inclui config, data\media
+   e data\postgres. Mantenha a aplicação fechada até terminar a cópia.
+4. Proteja a cópia. Ela contém dados pessoais e credenciais protegidas
+   pelo Windows. A cópia sozinha pode não permitir a recuperação em outra
+   conta ou computador. Guarde também os originais e as exportações
+   salvos fora do perfil.
+
+Para atualizar, encerre a aplicação e execute o instalador na mesma
+conta do Windows. O instalador substitui os arquivos do programa e
+preserva o perfil, inclusive banco, mídias, configurações e credenciais.
+
+Para desinstalar, use Configurações > Aplicativos no Windows. O perfil
+permanece no computador. A reinstalação na mesma conta volta a usar
+o perfil padrão. Outra conta, um perfil personalizado ou um ambiente
+de desenvolvimento podem ter históricos separados. O instalador não
+importa esses históricos automaticamente.
+
+COMO REABRIR ESTE GUIA
+
+No menu Iniciar, pesquise “Creator Content Hub — Guia do usuário”
+ou procure a entrada na letra C em Todos os aplicativos.
+Para abrir o arquivo diretamente, pressione Windows + R e cole
+%LOCALAPPDATA%\Programs\CreatorContentHub\LEIA-ME.txt

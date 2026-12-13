@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Guia do usuário | Creator Content Hub</title>
+    <link rel="icon" href="/favicon.ico">
+    <link rel="stylesheet" href="interface.css">
+    <style>
+        body {
+            margin: 0;
+            background: var(--hub-canvas);
+            color: var(--hub-ink);
+            font: 1rem/1.65 system-ui, sans-serif;
+        }
+        main {
+            max-width: 80ch;
+            margin: auto;
+            padding: clamp(1rem, 4vw, 3rem);
+            background: var(--hub-surface);
+        }
+        pre {
+            margin: 0;
+            font: inherit;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+        a { color: var(--hub-blue); }
+    </style>
+</head>
+<body>
+    <main>
+        <pre id="guia" aria-label="Guia do usuário">Carregando guia…</pre>
+        <p><a href="LEIA-ME.txt">Abrir o arquivo LEIA-ME.txt</a></p>
+    </main>
+    <script>
+        const guia = document.getElementById("guia");
+        fetch("LEIA-ME.txt")
+            .then(resposta => {
+                if (!resposta.ok) throw new Error(resposta.status);
+                return resposta.text();
+            })
+            .then(texto => { guia.textContent = texto; })
+            .catch(() => { guia.textContent = "Não foi possível carregar o guia. Abra o arquivo pelo link abaixo."; });
+    </script>
+</body>
+</html>

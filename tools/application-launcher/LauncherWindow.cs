@@ -21,7 +21,7 @@ internal sealed class LauncherWindow : Form
     internal LauncherWindow(EventWaitHandle drainSignal, EventWaitHandle immediateSignal)
     {
         Text = Product;
-        Icon = SystemIcons.Application;
+        Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
         Font = SystemFonts.MessageBoxFont;
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoSize = true;

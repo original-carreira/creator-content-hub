@@ -38,6 +38,7 @@ if ($BackendJar) { Copy-Item -LiteralPath $jar.FullName -Destination (Join-Path 
 Copy-Item -LiteralPath (Join-Path $repo 'tools/postgres-native/instance.ps1') -Destination $pgScripts
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'launch.ps1'), (Join-Path $PSScriptRoot 'runtime.conf') -Destination $support
 $exe = Join-Path $output 'CreatorContentHubLauncher.exe'
-& $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$exe" (Join-Path $PSScriptRoot 'ApplicationLauncher.cs') (Join-Path $PSScriptRoot 'ProcessSession.cs') (Join-Path $PSScriptRoot 'LauncherWindow.cs')
+$icon = Join-Path $repo 'backend/src/main/resources/frontend/favicon.ico'
+& $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/win32icon:$icon" "/out:$exe" (Join-Path $PSScriptRoot 'ApplicationLauncher.cs') (Join-Path $PSScriptRoot 'ProcessSession.cs') (Join-Path $PSScriptRoot 'LauncherWindow.cs')
 if ($LASTEXITCODE) { throw 'Falha ao compilar o launcher x64.' }
 Get-Item -LiteralPath $exe

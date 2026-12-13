@@ -37,7 +37,7 @@ try {
     $revision = & git -C $repo rev-parse HEAD
     $snapshot = Join-Path $root 'snapshot'
     $archive = Join-Path $root 'snapshot.zip'
-    & git -C $repo archive --format=zip -o $archive $revision backend
+    & git -C $repo archive --format=zip -o $archive $revision backend tools/windows-installer/LEIA-ME.txt
     Expand-Archive -LiteralPath $archive -DestinationPath $snapshot
 
     $backend = Join-Path $snapshot 'backend'
